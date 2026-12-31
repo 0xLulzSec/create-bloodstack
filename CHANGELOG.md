@@ -5,6 +5,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
+
+
 ## [0.1.0] - 2026-12-31
 
 ### Fixed
