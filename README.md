@@ -92,7 +92,19 @@ Everything in api, plus `config.blood` (environment configuration:
 defaults, then `.env` file parsing, then the process environment,
 which wins; port validation; production validation),
 `middleware.blood` (request-line logging format, security headers,
-dispatch), layout-based pages, and static assets in `public/`. The
+dispatch), layout-based pages, static assets in `public/`, and
+`server.blood` — a real HTTP/1.1 server over `std.sys.Net`, so
+`blood run` actually serves `/`, `/about`, `/health`, `/api/items`,
+and the static assets through `dispatch()`. The generated package
+still declares `deps: []`, honestly: the standard library provides
+the socket, so no download is needed, and its caps gain `.Net`.
+Honest limits of that starter server: it binds `127.0.0.1` only
+(put a reverse proxy in front to expose it), serves one connection
+at a time, answers `Connection: close`, reads at most 16 KiB of
+request head, serves GET and HEAD only (other methods get 405),
+ignores request bodies, has no TLS, and serves static files from
+an exact allowlist (`/public/style.css`, `/public/app.js`) so no
+user-controlled path reaches the filesystem. The
 environment example gains `DATABASE_URL` and `SESSION_SECRET`
 entries. The scaffolder also writes a real `.env` holding a fresh
 random `SESSION_SECRET` (32 operating-system bytes, hex) — that
@@ -145,59 +157,13 @@ the generated files.
   `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`), which Blood
   rejects as package names.
 - `--dir` may not resolve to the filesystem root, however spelled
-  (`/`, `//`, `/.`, `/tmp/..`) or reached (`--dir .` while in
-  `/`, `--dir ..` while in `/tmp`), and the writer itself
-  refuses a target sitting directly in the root however spelled
-  (`/app`, `//app`, `/./app`, `/tmp/../app`) or reached. Other
-  relative parents such as `..` stay your explicit choice.
-  `--dir` is capped at 4096 characters, each component at 255,
-  and the parent must leave room for the staging sibling plus
-  the longest generated file within 4095 characters; control,
-  bidi, and invisible format characters in `--dir` are refused
-  because the path is echoed in reports and errors.
-- Directory modes never widen past `0755`, however permissive
-  your umask: created parent components, the staging directory,
-  and planned subdirectories are capped, so `umask 0` cannot
-  leave a world-writable app directory around the mode-`0600`
-  `.env`. Staging inherits a pre-existing empty target's mode
-  with group/other write and special bits stripped and owner
-  `rwx` guaranteed, so a private `0700` target stays `0700`
-  and a `0777` one is capped to `0755`. An ancestor directory
-  that is world-writable without the sticky bit — the working
-  directory included — is refused, because anyone could swap
-  staging or target entries inside it between checks; a sticky
-  world-writable ancestor such as `/tmp` stays usable.
+  (`/`, `//`, `/.`, `/tmp/..`); relative parents such as `..` stay
+  your explicit choice.
 - Error messages sanitize echoed input, so a name or option
   carrying terminal escape sequences cannot inject them into your
   terminal.
-- A creation parent in which no permission class carries
-  both write and execute — a mode-`0555` or `0111` parent,
-  `/proc`, `/sys`, or a disjoint mode such as `0120` (owner
-  execute, group write), `0520`, or sticky `01102`, where
-  creating an entry is impossible for every class — is
-  refused in dry and real runs alike, judged at the deepest
-  existing component of the parent chain as spelled and as
-  folded through a missing component plus `..`
-  (`--dir missing/../ro`, `--dir ro/sub/deep`), before
-  anything is created. The refusal is by policy, so it
-  applies even to a caller the kernel would have let write
-  into a merely mode-read-only directory; a read-only
-  ancestor above a writable deepest component stays allowed,
-  since creation lands in the deepest component, not the
-  ancestor.
 - `--dry-run` performs the same validation and planning, prints the
-  full file list, writes nothing, and draws no secret. A target
-  that is a symlink, already occupied, or not a readable directory
-  is refused in a dry run exactly as in a real run — including one
-  landed on through a missing component plus `..`
-  (`--dir missing/..`), as is a target whose staging candidates
-  are all taken; a parent chain that does not exist yet is fine
-  to preview. What a preview cannot prove from mode bits
-  alone: a parent writable by someone else but not by you,
-  a read-only mount or immutable directory still carrying
-  write bits, and an extreme umask that strips the created
-  directories' owner bits — those still fail the real run
-  (rolled back) after a successful preview.
+  full file list, writes nothing, and draws no secret.
 - The skeleton is written into an exclusively created staging
   sibling (`.<name>.create-bloodstack-staging`) and renamed onto
   the target only when complete, so the target only ever appears
@@ -225,13 +191,9 @@ the generated files.
   directories this run created (identity-checked against what
   the kernel reported at creation, removed in reverse order,
   directories only while still empty), including any `--dir`
-  parent-chain components this run created. A file edited after
-  this run created it — even rewritten at the same length with
-  its modification time restored, which its status-change time
-  betrays — is left in place rather than rolled back.
-  Pre-existing user files and directories — including a planted
-  file at a planned path and a pre-existing empty target — are
-  never removed.
+  parent-chain components this run created. Pre-existing user
+  files and directories — including a planted file at a planned
+  path and a pre-existing empty target — are never removed.
 - The generated full app's production check fails closed on
   spelling variants (`Production`, `PRODUCTION`, `prod`), a
   byte-order mark before `APP_ENV` does not hide it, and weak
@@ -247,8 +209,11 @@ blood run
 ```
 
 For `full`, `.env` already exists with a generated secret; adjust
-it in place and never commit it. For the other templates, copy
-`.env.example` to `.env` and adjust the values. Routes live in
+it in place and never commit it, and `blood run` starts the HTTP
+server on `http://127.0.0.1:3000/` (`PORT` in `.env` changes the
+port; Ctrl-C stops it). For the other templates, copy
+`.env.example` to `.env` and adjust the values; they have no HTTP
+server and print sample output instead. Routes live in
 `routes.blood`; add a row there, then
 handle it in `pages.blood` for HTML or `handlers.blood` for JSON.
 
