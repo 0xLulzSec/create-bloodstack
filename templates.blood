@@ -184,6 +184,35 @@ pub fn json_escape(text: str) -> str {
             out.push(hex[c / 16..c / 16 + 1].clone())
             out.push(hex[c % 16..c % 16 + 1].clone())
             i = i + 1
+        } else if c == 60 {
+            // <, >, &: escaped so JSON is also safe embedded in
+            // an HTML <script> block (no </script> breakout).
+            out.push("\\u003c")
+            i = i + 1
+        } else if c == 62 {
+            out.push("\\u003e")
+            i = i + 1
+        } else if c == 38 {
+            out.push("\\u0026")
+            i = i + 1
+        } else if c == 127 {
+            // DEL: valid raw in JSON, escaped anyway so the output
+            // is safe in terminals, logs, and HTML script blocks.
+            out.push("\\u007f")
+            i = i + 1
+        } else if c == 226 && i + 2 < text.len()
+            && text.byte(i + 1) == 128
+            && (text.byte(i + 2) == 168 || text.byte(i + 2) == 169) {
+            // U+2028/U+2029 line/paragraph separators: valid raw in
+            // JSON but line terminators in JavaScript source, so
+            // escape them for script-embedded JSON. A lone
+            // surrogate cannot occur: text is a valid UTF-8 str.
+            if text.byte(i + 2) == 168 {
+                out.push("\\u2028")
+            } else {
+                out.push("\\u2029")
+            }
+            i = i + 3
         } else if c < 128 {
             out.push(text[i..i + 1].clone())
             i = i + 1
@@ -222,20 +251,41 @@ fn handlers_file() -> PlannedFile {
 
 // Request handlers for __NAME__. handle() is a pure function from
 // method and path to a Response, so it is easy to test and to mount
-// behind any HTTP layer.
+// behind any HTTP layer. Every response carries the default
+// security headers in its headers field; the HTTP layer you mount
+// this behind must send response.headers, not just status and body.
 
 pub struct Response {
     pub status: u64,
     pub content_type: str,
+    pub headers: Vec<str>,
     pub body: str,
 }
 
+pub fn default_security_headers() -> Vec<str> {
+    [
+        "x-content-type-options: nosniff",
+        "x-frame-options: DENY",
+        "referrer-policy: no-referrer",
+    ]
+}
+
 pub fn json_response(status: u64, body: str) -> Response {
-    Response { status, content_type: "application/json", body: body.clone() }
+    Response {
+        status,
+        content_type: "application/json",
+        headers: default_security_headers(),
+        body: body.clone(),
+    }
 }
 
 pub fn html_response(status: u64, body: str) -> Response {
-    Response { status, content_type: "text/html; charset=utf-8", body: body.clone() }
+    Response {
+        status,
+        content_type: "text/html; charset=utf-8",
+        headers: default_security_headers(),
+        body: body.clone(),
+    }
 }
 
 pub fn handle(method: str, path: str) -> Response {
@@ -545,26 +595,345 @@ fn middleware_file() -> PlannedFile {
     file("middleware.blood", r#"namespace __PKG__
 
 // Cross-cutting helpers for __NAME__: request logging format and the
-// response headers every page and API reply should carry.
+// response headers every page and API reply carries. dispatch()
+// guarantees the security headers are present on the response it
+// returns; the HTTP layer must send response.headers.
+
+// Make untrusted text safe for a log line or terminal: control
+// characters (CR, LF, ESC, DEL, ...) become "?", so a crafted path
+// or config value cannot forge extra log lines or inject terminal
+// escapes. Printable text, spaces, and whole UTF-8 characters pass
+// through unchanged.
+pub fn log_safe(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == 127 {
+            out.push("?")
+            i = i + 1
+        } else if c < 128 {
+            out.push(text[i..i + 1].clone())
+            i = i + 1
+        } else {
+            // Copy the whole UTF-8 character: slicing inside it traps.
+            let width = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+            let end = if i + width <= text.len() { i + width } else { text.len() }
+            out.push(text[i..end].clone())
+            i = end
+        }
+    }
+    move out
+}
 
 pub fn request_line(method: str, path: str, status: u64) -> str {
-    "${method} ${path} ${status}"
+    "${log_safe(method).replace(" ", "%20")} ${log_safe(path).replace(" ", "%20")} ${status}"
 }
 
 pub fn security_headers() -> Vec<str> {
-    [
-        "x-content-type-options: nosniff",
-        "x-frame-options: DENY",
-        "referrer-policy: no-referrer",
-    ]
+    default_security_headers()
 }
 
 pub fn dispatch(method: str, path: str) -> Response {
     let response = handle(method, path)
+    for header in security_headers() {
+        let present = false
+        for existing in response.headers {
+            if existing == header {
+                present = true
+            }
+        }
+        if !present {
+            response.headers.push(header.clone())
+        }
+    }
     response
 }
 "#)
 }
+
+fn server_file() -> PlannedFile {
+    file("server.blood", r#"namespace __PKG__
+
+// Minimal HTTP/1.1 layer for __NAME__, standard library only:
+// the generated package declares no dependencies (deps: []) and
+// needs none, because std.sys.Net provides the socket. This is
+// the wiring that makes "full" a running server, not just pure
+// handlers: main.blood calls serve_http(config) after config
+// validation, and every request goes through dispatch(), so the
+// security headers and log sanitizing in middleware.blood are
+// actually sent and logged.
+//
+// Honest limits (deliberate starter scope, not hidden): binds
+// 127.0.0.1 only (put a reverse proxy in front to expose it),
+// serves one connection at a time, answers Connection: close,
+// reads at most 16 KiB of request head, ignores request bodies,
+// and has no TLS. Only GET and HEAD are served; other methods
+// get 405. Static files are an exact allowlist
+// (/public/style.css, /public/app.js): no user-controlled path
+// ever reaches the filesystem, so there is no traversal surface.
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+}
+
+fn hex_digit(byte: u8) -> u64 {
+    if byte >= 48 && byte <= 57 {
+        (byte - 48).to_u64()
+    } else if byte >= 97 && byte <= 102 {
+        (byte - 87).to_u64()
+    } else if byte >= 65 && byte <= 70 {
+        (byte - 55).to_u64()
+    } else {
+        16
+    }
+}
+
+// Percent-decode a request path fail-closed: a bad % escape, a
+// decoded control character (NUL, CR, LF, DEL, ...), or bytes
+// that are not valid UTF-8 reject the whole request instead of
+// being guessed at or silently dropped.
+pub fn percent_decode_path(target: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == 37 {
+            if i + 2 >= target.len() {
+                return .None
+            }
+            let hi = hex_digit(target.byte(i + 1))
+            let lo = hex_digit(target.byte(i + 2))
+            if hi > 15 || lo > 15 {
+                return .None
+            }
+            bytes.push((hi * 16 + lo).to_u8())
+            i = i + 3
+        } else {
+            bytes.push(c)
+            i = i + 1
+        }
+    }
+    for byte in bytes {
+        if byte < 32 || byte == 127 {
+            return .None
+        }
+    }
+    match try str.from_utf8(bytes) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+// Parse the request line fail-closed: exactly
+// "METHOD SP /target SP HTTP/1.0|HTTP/1.1", an uppercase-letter
+// method, and a target starting with "/" and carrying no control
+// characters. The query string is stripped before decoding, so
+// an encoded "?" stays part of the path. Anything else is None
+// and the caller answers 400 without dispatching.
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let line_end = match try raw.find("\r\n") {
+        .Ok(v) => v,
+        .Err(_) => match try raw.find("\n") {
+            .Ok(v) => v,
+            .Err(_) => raw.len(),
+        },
+    }
+    let line = raw[0..line_end].clone()
+    let parts = line.split(" ")
+    if parts.len() != 3 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method.is_empty() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return .None
+    }
+    let i: u64 = 0
+    while i < method.len() {
+        let c = method.byte(i)
+        if c < 65 || c > 90 {
+            return .None
+        }
+        i = i + 1
+    }
+    if !target.starts_with("/") {
+        return .None
+    }
+    let j: u64 = 0
+    while j < target.len() {
+        let c = target.byte(j)
+        if c <= 32 || c == 127 {
+            return .None
+        }
+        j = j + 1
+    }
+    let query = match try target.find("?") {
+        .Ok(v) => v,
+        .Err(_) => target.len(),
+    }
+    match percent_decode_path(target[0..query].clone()) {
+        .Some(path) => .Some(HttpRequest { method, path }),
+        .None => .None,
+    }
+}
+
+pub fn http_reason(status: u64) -> str {
+    if status == 200 {
+        "OK"
+    } else if status == 400 {
+        "Bad Request"
+    } else if status == 404 {
+        "Not Found"
+    } else if status == 405 {
+        "Method Not Allowed"
+    } else {
+        "Internal Server Error"
+    }
+}
+
+// Render a Response as HTTP/1.1 bytes. Header lines and the
+// content type are dropped or replaced if they ever contained
+// CR/LF, so a response value cannot split into extra headers;
+// content-length is the body byte length, and HEAD keeps that
+// length while omitting the body.
+pub fn render_http_response(response: Response, head_only: bool) -> str {
+    let content_type = if response.content_type.contains("\r")
+        || response.content_type.contains("\n") {
+        "application/octet-stream"
+    } else {
+        response.content_type.clone()
+    }
+    let out = "HTTP/1.1 ${response.status} ${http_reason(response.status)}\r\ncontent-type: ${content_type}\r\n"
+    for header in response.headers {
+        if !header.contains("\r") && !header.contains("\n") {
+            out.push("${header}\r\n")
+        }
+    }
+    out.push("content-length: ${response.body.len()}\r\nconnection: close\r\n\r\n")
+    if !head_only {
+        out.push(response.body.clone())
+    }
+    move out
+}
+
+fn static_response(path: str) -> Option<Response> needs { std.sys.Fs } {
+    let file_path = if path == "/public/style.css" {
+        "public/style.css"
+    } else if path == "/public/app.js" {
+        "public/app.js"
+    } else {
+        return .None
+    }
+    let content_type = if path == "/public/style.css" {
+        "text/css; charset=utf-8"
+    } else {
+        "text/javascript; charset=utf-8"
+    }
+    let found: Option<str> = try std.sys.Fs.read_text(file_path)
+    let body = match found {
+        .Some(v) => v,
+        .None => return .Some(html_response(404, not_found_page(path))),
+    }
+    .Some(Response {
+        status: 200,
+        content_type: content_type.clone(),
+        headers: default_security_headers(),
+        body,
+    })
+}
+
+fn head_complete(raw: Vec<u8>) -> bool {
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw[i] == 10 && raw[i + 1] == 10 {
+            return true
+        }
+        if i + 3 < raw.len() && raw[i] == 13 && raw[i + 1] == 10
+            && raw[i + 2] == 13 && raw[i + 3] == 10 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn handle_connection(conn: std.os.Fd)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    // Accumulate raw bytes and decode once the head is complete:
+    // a multi-byte character split across recv chunks must not
+    // vanish, and invalid UTF-8 rejects instead of being dropped.
+    let raw: Vec<u8> = []
+    while raw.len() < 16384 && !head_complete(raw.clone()) {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? }
+            catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            break
+        }
+        for byte in chunk.into_vec() {
+            raw.push(byte)
+        }
+    }
+    let text = match try str.from_utf8(raw) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let request: Option<HttpRequest> = if text.is_empty() {
+        .None
+    } else {
+        parse_http_request(text)
+    }
+    let method = "-"
+    let path = "-"
+    let response = match request {
+        .Some(req) => {
+            method = req.method.clone()
+            path = req.path.clone()
+            if req.method != "GET" && req.method != "HEAD" {
+                json_response(405, "{\"error\":\"method not allowed\"}")
+            } else {
+                match static_response(req.path.clone()) {
+                    .Some(found) => found,
+                    .None => dispatch("GET", req.path.clone()),
+                }
+            }
+        },
+        .None => json_response(400, "{\"error\":\"bad request\"}"),
+    }
+    let rendered = render_http_response(response.clone(), method == "HEAD")
+    let _sent: bool = try {
+        std.sys.Net.send(conn, std.bytes.of_str(rendered))?;
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Stdio.eprintln(request_line(method, path, response.status))
+}
+
+// Bind 127.0.0.1 on the configured port and serve until killed.
+// A bind failure (port already in use) fails the process instead
+// of pretending to serve.
+pub fn serve_http(config: Config)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(config.port.to_u16()),
+        std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("listening on http://127.0.0.1:${config.port}/ (Ctrl-C to stop)\n")?
+    while true {
+        let conn = match try std.sys.Net.accept(listener) {
+            .Ok(fd) => fd,
+            .Err(_) => continue,
+        }
+        handle_connection(conn)
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+"#)
+}
+
 
 fn main_full_file() -> PlannedFile {
     file("main.blood", r#"namespace __PKG__
@@ -572,12 +941,12 @@ fn main_full_file() -> PlannedFile {
 // Entry point for __NAME__. Loads config (.env file, then the
 // process environment), refuses to run in production with a weak
 // or placeholder secret, warns loudly about one in development,
-// prints the route table, and dispatches a few sample requests
-// through the middleware layer so a fresh skeleton does something
-// visible; wire dispatch() into your HTTP layer when you add one.
-// The secret itself is never printed.
+// prints the route table, and serves HTTP on 127.0.0.1 at the
+// configured PORT through dispatch() (see server.blood for the
+// honest limits: sequential, Connection: close, no TLS, GET and
+// HEAD only). The secret itself is never printed.
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let config = config_from_dotenv(".env")
     match validate_config(config) {
         .Ok(_) => {},
@@ -589,14 +958,11 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
     if is_weak_secret(config.session_secret) {
         std.sys.Stdio.eprintln("WARNING: SESSION_SECRET is missing, short, or a placeholder. Set a real generated secret in .env before deploying; never deploy the .env.example value.")
     }
-    std.sys.Stdio.write_out("${config.app_name} (${config.env}) on port ${config.port}\n\nRoutes:\n")?
+    std.sys.Stdio.write_out("${log_safe(config.app_name)} (${log_safe(config.env)})\n\nRoutes:\n")?
     for route in routes() {
         std.sys.Stdio.write_out("  ${route.method} ${route.path} -> ${route.handler}\n")?
     }
-    let health = dispatch("GET", "/health")
-    std.sys.Stdio.write_out("\n${request_line("GET", "/health", health.status)} ${health.body}\n")?
-    let items = dispatch("GET", "/api/items")
-    std.sys.Stdio.write_out("${request_line("GET", "/api/items", items.status)} ${items.body}\n")?
+    serve_http(config)?
 }
 "#)
 }
@@ -617,6 +983,11 @@ test "pages render the app name" {
     assert not_found_page("/nope").contains("/nope")
     assert not_found_page("/<script>").contains("&lt;script&gt;")
     assert !not_found_page("/<script>").contains("<script>")
+    assert not_found_page("/<script>alert(1)</script>")
+        .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !not_found_page("/<script>alert(1)</script>")
+        .contains("<script>alert(1)</script>")
+    assert not_found_page("/a&b\"c'd").contains("/a&amp;b&quot;c&#39;d")
 }
 "#)
 }
@@ -637,12 +1008,19 @@ test "pages render the app name" {
     assert not_found_page("/nope").contains("/nope")
     assert not_found_page("/<script>").contains("&lt;script&gt;")
     assert !not_found_page("/<script>").contains("<script>")
+    assert not_found_page("/<script>alert(1)</script>")
+        .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !not_found_page("/<script>alert(1)</script>")
+        .contains("<script>alert(1)</script>")
+    assert not_found_page("/a&b\"c'd").contains("/a&amp;b&quot;c&#39;d")
 }
 
 test "health handler reports ok" {
     let response = handle("GET", "/health")
     assert response.status == 200
     assert response.body.contains("\"ok\":true")
+    assert response.headers.len() == 3
+    assert response.headers[0] == "x-content-type-options: nosniff"
 }
 
 test "items handler returns the sample model as json" {
@@ -662,6 +1040,16 @@ test "json escaping covers quotes and newlines" {
     assert json_escape("a\"b\nc") == "a\\\"b\\nc"
     assert json_escape("a\u{1}b") == "a\\u0001b"
     assert json_escape("café") == "café"
+    assert json_escape("a\u{8}b") == "a\\u0008b"
+    assert json_escape("a\u{c}b") == "a\\u000cb"
+    assert json_escape("a\u{1f}b") == "a\\u001fb"
+    assert json_escape("a\\b") == "a\\\\b"
+    assert json_escape("a\u{0}b") == "a\\u0000b"
+    assert json_escape("a\u{7f}b") == "a\\u007fb"
+    assert json_escape("a\u{2028}b") == "a\\u2028b"
+    assert json_escape("a\u{2029}b") == "a\\u2029b"
+    assert json_escape("a\tb\rc") == "a\\tb\\rc"
+    assert json_escape("</script>&") == "\\u003c/script\\u003e\\u0026"
 }
 "#)
 }
@@ -683,6 +1071,11 @@ test "pages render through the layout" {
     assert not_found_page("/nope").contains("/nope")
     assert not_found_page("/<script>").contains("&lt;script&gt;")
     assert !not_found_page("/<script>").contains("<script>")
+    assert not_found_page("/<script>alert(1)</script>")
+        .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !not_found_page("/<script>alert(1)</script>")
+        .contains("<script>alert(1)</script>")
+    assert not_found_page("/a&b\"c'd").contains("/a&amp;b&quot;c&#39;d")
     assert layout("</title><script>alert(1)</script>", "x")
         .contains("&lt;/title&gt;&lt;script&gt;")
     assert !layout("</title><script>alert(1)</script>", "x")
@@ -693,6 +1086,8 @@ test "health handler reports ok" {
     let response = handle("GET", "/health")
     assert response.status == 200
     assert response.body.contains("\"ok\":true")
+    assert response.headers.len() == 3
+    assert response.headers[0] == "x-content-type-options: nosniff"
 }
 
 test "items handler returns the sample model as json" {
@@ -712,6 +1107,16 @@ test "json escaping covers quotes, controls, and utf-8" {
     assert json_escape("a\"b\nc") == "a\\\"b\\nc"
     assert json_escape("a\u{1}b") == "a\\u0001b"
     assert json_escape("café") == "café"
+    assert json_escape("a\u{8}b") == "a\\u0008b"
+    assert json_escape("a\u{c}b") == "a\\u000cb"
+    assert json_escape("a\u{1f}b") == "a\\u001fb"
+    assert json_escape("a\\b") == "a\\\\b"
+    assert json_escape("a\u{0}b") == "a\\u0000b"
+    assert json_escape("a\u{7f}b") == "a\\u007fb"
+    assert json_escape("a\u{2028}b") == "a\\u2028b"
+    assert json_escape("a\u{2029}b") == "a\\u2029b"
+    assert json_escape("a\tb\rc") == "a\\tb\\rc"
+    assert json_escape("</script>&") == "\\u003c/script\\u003e\\u0026"
 }
 
 test "config defaults and port parsing" {
@@ -784,12 +1189,96 @@ test "middleware formats request lines and headers" {
     assert request_line("GET", "/health", 200) == "GET /health 200"
     assert security_headers().len() == 3
     assert dispatch("GET", "/health").status == 200
+    // Security headers are applied to the dispatched response,
+    // not merely defined.
+    let response = dispatch("GET", "/health")
+    assert response.headers.len() == 3
+    assert response.headers[0] == "x-content-type-options: nosniff"
+    assert response.headers[1] == "x-frame-options: DENY"
+    assert response.headers[2] == "referrer-policy: no-referrer"
+    assert dispatch("GET", "/nope").headers.len() == 3
+    // CRLF / ESC in a path cannot forge a log line or inject
+    // terminal escapes; spaces cannot split the fields either.
+    let forged = request_line("GET", "/x\r\nFAKE LOG", 200)
+    assert !forged.contains("\r")
+    assert !forged.contains("\n")
+    assert forged == "GET /x??FAKE%20LOG 200"
+    assert !request_line("GET", "/x\u{1b}[31m", 200).contains("\u{1b}")
+    assert log_safe("plain name") == "plain name"
+}
+
+test "http request parsing is fail-closed" {
+    let ok = parse_http_request("GET /health HTTP/1.1\r\nhost: x\r\n\r\n")
+    assert ok is .Some(_)
+    match ok {
+        .Some(req) => {
+            assert req.method == "GET"
+            assert req.path == "/health"
+        },
+        .None => assert false,
+    }
+    // Query stripped before decoding; encoded ? stays in path.
+    match parse_http_request("GET /api/items?page=2 HTTP/1.0\n\n") {
+        .Some(req) => assert req.path == "/api/items",
+        .None => assert false,
+    }
+    match parse_http_request("GET /a%3Fb HTTP/1.1\r\n\r\n") {
+        .Some(req) => assert req.path == "/a?b",
+        .None => assert false,
+    }
+    match parse_http_request("GET /caf%C3%A9 HTTP/1.1\r\n\r\n") {
+        .Some(req) => assert req.path == "/café",
+        .None => assert false,
+    }
+    // A second request line in the head is just an ignored header
+    // line: only the first line dispatches, and the connection
+    // closes after one response, so nothing is smuggled.
+    match parse_http_request("GET /x HTTP/1.1\r\nGET /y HTTP/1.1\r\n\r\n") {
+        .Some(req) => assert req.path == "/x",
+        .None => assert false,
+    }
+    assert parse_http_request("get /x HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET x HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /x HTTP/2.0\r\n\r\n") is .None
+    assert parse_http_request("GET /x") is .None
+    assert parse_http_request("GET  /x HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /%zz HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /%2 HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /%00 HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /%0d%0a HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /%7f HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("GET /%ff HTTP/1.1\r\n\r\n") is .None
+    assert parse_http_request("") is .None
+}
+
+test "http response rendering cannot split headers" {
+    let rendered = render_http_response(dispatch("GET", "/health"), false)
+    assert rendered.starts_with("HTTP/1.1 200 OK\r\n")
+    assert rendered.contains("x-content-type-options: nosniff\r\n")
+    assert rendered.contains("content-length: ")
+    assert rendered.contains("connection: close\r\n\r\n")
+    assert rendered.contains("\"ok\":true")
+    let head = render_http_response(dispatch("GET", "/health"), true)
+    assert !head.contains("\"ok\":true")
+    assert head.contains("content-length: ")
+    let evil = Response {
+        status: 200,
+        content_type: "text/plain\r\nx-injected: 1",
+        headers: ["x-ok: 1", "x-bad: 2\r\nx-injected: 1"],
+        body: "hi",
+    }
+    let safe = render_http_response(evil, false)
+    assert !safe.contains("x-injected")
+    assert safe.contains("x-ok: 1\r\n")
+    assert safe.contains("content-length: 2\r\n")
+    assert render_http_response(json_response(405, "{}"), false)
+        .starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
 }
 "#)
 }
 
-fn readme_file(layout: str, extra: str) -> PlannedFile {
-    file("README.md", "# __NAME__\n\nA new application in pure Blood, generated from the `__TEMPLATE__` template.\n\n## Run\n\n```bash\nblood test\nblood run\n```\n\nCopy `.env.example` to `.env` and adjust the values for your\nenvironment. The entry point prints the route table and a few\nsample responses; wire the route and handler functions into your\nHTTP layer when you add one.\n\n## Layout\n\n${layout}\n${extra}## License\n\nMIT. Add a LICENSE file with your own copyright line.\n")
+fn readme_file(run_note: str, layout: str, extra: str) -> PlannedFile {
+    file("README.md", "# __NAME__\n\nA new application in pure Blood, generated from the `__TEMPLATE__` template.\n\n## Run\n\n```bash\nblood test\nblood run\n```\n\n${run_note}\n## Layout\n\n${layout}\n${extra}## License\n\nMIT. Add a LICENSE file with your own copyright line.\n")
 }
 
 fn style_file() -> PlannedFile {
@@ -825,6 +1314,7 @@ pub fn template_files(template: Template) -> Vec<PlannedFile> {
             env_file(""),
             gitignore_file(),
             readme_file(
+                "Copy `.env.example` to `.env` and adjust the values for your\nenvironment. The entry point prints the route table and the home\npage; this template has no HTTP server — wire the route and page\nfunctions into your HTTP layer when you add one.\n",
                 "- `main.blood` — entry point\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages as plain strings\n- `tests.blood` — route and page tests\n- `.env.example` — environment variables\n",
                 "",
             ),
@@ -840,12 +1330,13 @@ pub fn template_files(template: Template) -> Vec<PlannedFile> {
             env_file(""),
             gitignore_file(),
             readme_file(
+                "Copy `.env.example` to `.env` and adjust the values for your\nenvironment. The entry point prints the route table and a few\nsample responses; this template has no HTTP server — handlers are\npure functions to mount behind an HTTP layer you add.\n",
                 "- `main.blood` — entry point with sample dispatches\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages as plain strings\n- `models.blood` — domain records and JSON encoding\n- `handlers.blood` — pure method-and-path request handlers\n- `tests.blood` — route, page, and handler tests\n- `.env.example` — environment variables\n",
                 "Handlers are pure functions from method and path to a response,\nso they test without a server and mount behind any HTTP layer.\n\n",
             ),
         ],
         .Full => [
-            package_file(".Env, .Fs, .Stdio"),
+            package_file(".Env, .Fs, .Net, .Stdio"),
             main_full_file(),
             routes_file(),
             pages_full_file(),
@@ -853,6 +1344,7 @@ pub fn template_files(template: Template) -> Vec<PlannedFile> {
             handlers_file(),
             config_file(),
             middleware_file(),
+            server_file(),
             tests_full_file(),
             env_file("# DATABASE_URL defaults to a local sqlite file: a deliberate\n# starter decision so the app runs with no database setup.\n# Production validation only refuses an empty URL, so set a real DATABASE_URL\n# before deploying to production unless local sqlite is intended.\nDATABASE_URL=sqlite://./app.db
 # WARNING: placeholder, not a secret. Replace it in .env; never deploy this value.
@@ -862,8 +1354,9 @@ SESSION_SECRET=change-me-in-production
             style_file(),
             script_file(),
             readme_file(
-                "- `main.blood` — entry point with sample dispatches\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages with a shared layout\n- `models.blood` — domain records and JSON encoding\n- `handlers.blood` — pure method-and-path request handlers\n- `config.blood` — environment configuration with defaults\n- `middleware.blood` — request logging and response headers\n- `public/` — static stylesheet and script\n- `tests.blood` — route, page, handler, and config tests\n- `.env.example` — environment variables\n",
-                "Handlers are pure functions from method and path to a response,\nso they test without a server and mount behind any HTTP layer.\n\nThe scaffolder wrote a real random `SESSION_SECRET` to `.env`\n(gitignored, mode 0600): never commit or share that file.\n`.env.example` holds only a public placeholder, and the app\nrefuses to run in production with a placeholder, short, or\nmissing secret. Config reads `.env`, then the process\nenvironment, which wins.\n\nDATABASE_URL in `.env` defaults to a local sqlite file\n(`sqlite://./app.db`): a deliberate starter decision so the app\nruns with no database setup. Production validation only refuses\nan empty DATABASE_URL, so set a real DATABASE_URL before\ndeploying to production unless local sqlite is really intended\n(it does not survive ephemeral or multi-instance deploys).\n\n",
+                "`blood run` starts a real HTTP server (standard library only,\nno dependencies to download: `deps: []` is deliberate) on\nhttp://127.0.0.1:3000/ — set `PORT` in `.env` to change the port.\nTry `/`, `/about`, `/health`, `/api/items`, and\n`/public/style.css`. Honest limits: localhost bind only (put a\nreverse proxy in front to expose it), one connection at a time,\n`Connection: close`, GET and HEAD only, no TLS, request bodies\nignored. `.env` already holds a generated secret; adjust it in\nplace and never commit it.\n",
+                "- `main.blood` — entry point: config validation, then HTTP serve\n- `server.blood` — minimal HTTP/1.1 layer over std.sys.Net\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages with a shared layout\n- `models.blood` — domain records and JSON encoding\n- `handlers.blood` — pure method-and-path request handlers\n- `config.blood` — environment configuration with defaults\n- `middleware.blood` — request logging and response headers\n- `public/` — static stylesheet and script\n- `tests.blood` — route, page, handler, and config tests\n- `.env.example` — environment variables\n",
+                "Handlers are pure functions from method and path to a response,\nso they test without a server; `server.blood` mounts them behind\nthe included HTTP layer via `dispatch()`.\n\nThe scaffolder wrote a real random `SESSION_SECRET` to `.env`\n(gitignored, mode 0600): never commit or share that file.\n`.env.example` holds only a public placeholder, and the app\nrefuses to run in production with a placeholder, short, or\nmissing secret. Config reads `.env`, then the process\nenvironment, which wins.\n\nDATABASE_URL in `.env` defaults to a local sqlite file\n(`sqlite://./app.db`): a deliberate starter decision so the app\nruns with no database setup. Production validation only refuses\nan empty DATABASE_URL, so set a real DATABASE_URL before\ndeploying to production unless local sqlite is really intended\n(it does not survive ephemeral or multi-instance deploys).\n\n",
             ),
         ],
     }

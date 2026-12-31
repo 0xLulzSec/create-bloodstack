@@ -46,7 +46,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } f
                 if report.template == .Full {
                     std.sys.Stdio.write_out("\nA random SESSION_SECRET was written to ${report.target}/.env (gitignored, mode 0600). Never commit or share that file; .env.example holds only a placeholder.\n")?
                 }
-                std.sys.Stdio.write_out("\nNext steps:\n  cd ${report.target}\n  blood test\n  blood run\n")?
+                std.sys.Stdio.write_out("\nNext steps:\n  cd ${shell_quote(report.target)}\n  blood test\n  blood run\n")?
             }
         }
     }
