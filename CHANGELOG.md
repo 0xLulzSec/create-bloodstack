@@ -5,6 +5,113 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Audit 2026-12-31: generated pages escape the reflected 404 path
+  and the full template's layout `<title>` (`html_escape`), closing
+  reflected XSS in scaffolded apps; the filesystem-root guard
+  refuses every root spelling (`//`, `///`, `/.`, `/tmp/..`, ...)
+  for both `--dir` and the writer target.
+
+- Ancestor/parent-chain and kill residuals: every existing
+  component of the `--dir` chain must now be a real directory —
+  a symlinked ancestor (parent itself, mid-chain, or before a
+  `..` segment) is refused instead of written through, in
+  dry-run too; missing components are created one by one
+  exclusively and rolled back on failure instead of
+  `make_dir_all` stranding them. The skeleton is written into
+  an exclusively created staging sibling
+  (`.<name>.create-bloodstack-staging`) and renamed onto the
+  target only when complete, so a kill mid-write leaves no
+  partial target (at most the staging directory, which the next
+  run steps around without reusing or deleting it) and a retry
+  succeeds; files are flushed to stable storage before they
+  count as written. The writer itself now refuses unsafe planned
+  paths and symlinked ancestors, creates deep planned parent
+  chains component by component, and a literal `--dir ~/...`
+  is refused instead of creating a `~` directory.
+- The generated full template's production check fails closed on
+  `APP_ENV` spelling variants (`Production`, `PRODUCTION`,
+  `prod`), a UTF-8 byte-order mark no longer swallows the first
+  `.env` key, `export<TAB>` is parsed, and weak secrets now
+  include uppercase placeholders, low-distinct-character values,
+  and exact repetitions of a short unit.
+- A partway write failure no longer leaves a partial directory
+  (or, when the `.env` write itself failed, a truncated secret):
+  planned paths are preflighted before the first write, the
+  secret-bearing `.env` is always written last regardless of
+  plan order, and a failure rolls back exactly the files and
+  directories this run created — identity-checked, reverse
+  order, directories only while empty — without ever removing
+  pre-existing user files or directories. Exclusive-create
+  writes are unchanged.
+
+- Argument parsing is deterministic in any order: duplicate valued
+  options (`--template`/`-t`, `--dir`) are errors instead of silent
+  last-one-wins, `--` ends option parsing, `-t=<name>` works, a
+  valued option never swallows the next flag as its value
+  (`--dir --dry-run` no longer creates a directory named
+  `--dry-run`), the optional `new` word is only first and once, and
+  `--help`/`--version`/`--list-templates` validate the whole line
+  instead of short-circuiting past later errors.
+- TOCTOU hardening: the target and each file's parent directory are
+  re-statted before every write, directories are created
+  exclusively and must be real directories (not symlinks), and
+  files are written exclusive-create, so a planted or raced-in
+  symlink/file at a planned path fails instead of being followed
+  or truncated. An ancestor above the target swapped in the final
+  instant before open remains a documented residual without a
+  dirfd/openat API.
+- The full template no longer ships only a placeholder secret: a
+  fresh random `SESSION_SECRET` (32 OS bytes, hex, via the new
+  `.Random` cap) is generated into a gitignored mode-`0600` `.env`
+  and never printed; `.env.example` keeps a loud placeholder
+  warning. Generated `config.blood` now parses `.env` text
+  (comments, `export`, quotes, duplicates), overlays the process
+  environment, reads `DATABASE_URL`/`SESSION_SECRET`, and refuses
+  production runs with a weak/placeholder/missing secret or empty
+  database URL, warning loudly in development.
+
+- Generated skeletons now pass `blood check` and `blood test`:
+  the route lookup clones the matched route instead of returning a
+  borrowed view, which the checker rejected in all three templates.
+- A symlinked target directory is refused instead of being written
+  through into wherever it points; planned file paths already
+  occupied by anything (a planted symlink included) are never
+  written over.
+- `--dir` spellings that resolve to the filesystem root (`//`,
+  `/.`, `/tmp/..`) are refused like `/` already was.
+- Reserved names now include the Blood keywords `loop`, `break`,
+  `continue`, `self`, and `const`, plus the Windows device names
+  (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`):
+  scaffolding any of them generated an app that did not check.
+- Error messages sanitize echoed names and options, so terminal
+  escape sequences in the input cannot inject into the terminal.
+- Generated pages escape the reflected path in the not-found page
+  (and the layout title), and the generated JSON escaper covers
+  every control character without breaking UTF-8 text.
+
+### Added
+
+- `ci-smoke.sh`: builds the CLI, scaffolds all three templates into
+  a temp directory, proves each generated app checks, tests, and
+  runs, and pins the negative cases (traversal, reserved and
+  device names, root `--dir`, occupied and symlinked targets,
+  dry-run writing nothing).
+
+### Notes
+
+- Install shape is an open owner decision (binary release vs
+  `blood pkg` dependency vs source only; see the README Install
+  section). Nothing is published or pinned yet.
+- Production `DATABASE_URL` default is a deliberate, documented
+  decision, unchanged in this round: the generated `.env` /
+  `.env.example` default to a local sqlite file and production
+  validation only refuses an empty URL, so `APP_ENV=production`
+  keeps sqlite unless the operator sets a real `DATABASE_URL`.
+  Refusing the sqlite default in production would be a behavior
+  change for the owner to decide, not a silent fix.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

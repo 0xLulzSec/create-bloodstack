@@ -3,7 +3,7 @@ namespace create_bloodstack
 // Command-line entry point. All decisions live in scaffold.blood
 // (parse_args, plan, generate); this file only prints results.
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let options = match parse_args(std.os.args()) {
         .Ok(v) => v,
         .Err(m) => {
@@ -34,11 +34,17 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.I
                 for path in report.files {
                     std.sys.Stdio.write_out("  would create ${path}\n")?
                 }
+                if report.template == .Full {
+                    std.sys.Stdio.write_out("A random SESSION_SECRET would be generated into ${report.target}/.env (gitignored, mode 0600); it is not shown here.\n")?
+                }
                 std.sys.Stdio.write_out("Nothing was written. Run again without --dry-run to create it.\n")?
             } else {
                 std.sys.Stdio.write_out("Created ${report.target}/ from the ${template_name(report.template)} template\n")?
                 for path in report.files {
                     std.sys.Stdio.write_out("  create ${path}\n")?
+                }
+                if report.template == .Full {
+                    std.sys.Stdio.write_out("\nA random SESSION_SECRET was written to ${report.target}/.env (gitignored, mode 0600). Never commit or share that file; .env.example holds only a placeholder.\n")?
                 }
                 std.sys.Stdio.write_out("\nNext steps:\n  cd ${report.target}\n  blood test\n  blood run\n")?
             }

@@ -4,7 +4,6 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.28"
     entry: "create_bloodstack.main"
-    caps: [.Env, .Fs, .Stdio]
-    test_caps: [.Env, .Fs]
+    caps: [.Env, .Fs, .Random, .Stdio]
     deps: []
 }

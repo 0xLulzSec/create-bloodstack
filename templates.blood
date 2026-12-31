@@ -28,7 +28,7 @@ dist/
 }
 
 fn env_file(extra: str) -> PlannedFile {
-    file(".env.example", "# Copy to .env and adjust for your environment.\nAPP_NAME=__NAME__\nAPP_ENV=development\nPORT=3000\n${extra}")
+    file(".env.example", "# Example only. Copy to .env and adjust for your environment.\n# WARNING: any placeholder secret below is public knowledge and\n# must never be deployed; the generated config refuses it in\n# production. The full template already wrote a real random\n# secret to .env (gitignored) -- keep that file private.\nAPP_NAME=__NAME__\nAPP_ENV=development\nPORT=3000\n${extra}")
 }
 
 fn routes_file() -> PlannedFile {
@@ -56,7 +56,7 @@ pub fn routes() -> Vec<Route> {
 pub fn find_route(method: str, path: str) -> Option<Route> {
     for route in routes() {
         if route.method == method && route.path == path {
-            return .Some(route)
+            return .Some(route.clone())
         }
     }
     .None
@@ -70,6 +70,11 @@ fn pages_file() -> PlannedFile {
 // HTML pages for __NAME__, returned as plain strings so they can be
 // tested without a server and rendered by any HTTP layer you add.
 
+pub fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
 pub fn home_page() -> str {
     "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>__NAME__</title></head>\n<body><h1>__NAME__</h1><p>Your new application is running.</p></body>\n</html>\n"
 }
@@ -79,7 +84,7 @@ pub fn about_page() -> str {
 }
 
 pub fn not_found_page(path: str) -> str {
-    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Not found</title></head>\n<body><h1>Not found</h1><p>No page at ${path}.</p></body>\n</html>\n"
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Not found</title></head>\n<body><h1>Not found</h1><p>No page at ${html_escape(path)}.</p></body>\n</html>\n"
 }
 "#)
 }
@@ -91,8 +96,15 @@ fn pages_full_file() -> PlannedFile {
 // strings, so they can be tested without a server and rendered by
 // any HTTP layer you add.
 
+pub fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// The title is text and is escaped; the body is HTML by design, so
+// escape any untrusted values before interpolating them into it.
 pub fn layout(title: str, body: str) -> str {
-    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>${title} - __NAME__</title><link rel=\"stylesheet\" href=\"/public/style.css\"></head>\n<body><header><a href=\"/\">__NAME__</a> <a href=\"/about\">About</a></header><main>${body}</main><script src=\"/public/app.js\"></script></body>\n</html>\n"
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>${html_escape(title)} - __NAME__</title><link rel=\"stylesheet\" href=\"/public/style.css\"></head>\n<body><header><a href=\"/\">__NAME__</a> <a href=\"/about\">About</a></header><main>${body}</main><script src=\"/public/app.js\"></script></body>\n</html>\n"
 }
 
 pub fn home_page() -> str {
@@ -104,7 +116,7 @@ pub fn about_page() -> str {
 }
 
 pub fn not_found_page(path: str) -> str {
-    layout("Not found", "<h1>Not found</h1><p>No page at ${path}.</p>")
+    layout("Not found", "<h1>Not found</h1><p>No page at ${html_escape(path)}.</p>")
 }
 "#)
 }
@@ -147,8 +159,42 @@ pub fn sample_items() -> Vec<Item> {
 }
 
 pub fn json_escape(text: str) -> str {
-    text.replace("\\", "\\\\").replace("\"", "\\\"")
-        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 34 {
+            out.push("\\\"")
+            i = i + 1
+        } else if c == 92 {
+            out.push("\\\\")
+            i = i + 1
+        } else if c == 10 {
+            out.push("\\n")
+            i = i + 1
+        } else if c == 13 {
+            out.push("\\r")
+            i = i + 1
+        } else if c == 9 {
+            out.push("\\t")
+            i = i + 1
+        } else if c < 32 {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(hex[c / 16..c / 16 + 1].clone())
+            out.push(hex[c % 16..c % 16 + 1].clone())
+            i = i + 1
+        } else if c < 128 {
+            out.push(text[i..i + 1].clone())
+            i = i + 1
+        } else {
+            // Copy the whole UTF-8 character: slicing inside it traps.
+            let width = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+            out.push(text[i..i + width].clone())
+            i = i + width
+        }
+    }
+    move out
 }
 
 pub fn item_json(item: Item) -> str {
@@ -231,21 +277,50 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 fn config_file() -> PlannedFile {
     file("config.blood", r#"namespace __PKG__
 
-// Runtime configuration for __NAME__, read from the environment with
-// development defaults. See .env.example for the variable names.
+// Runtime configuration for __NAME__. Values come from defaults,
+// then a .env file, then the process environment (which wins).
+// See .env.example for the variable names. The .env file the
+// scaffolder generated holds a real random SESSION_SECRET and is
+// gitignored; .env.example holds only a public placeholder, which
+// validate_config refuses in production. Secrets are never printed.
+//
+// DATABASE_URL decision (deliberate, documented -- do not change
+// silently): default_config leaves it empty, but the .env and
+// .env.example the scaffolder writes default it to a local sqlite
+// file (sqlite://./app.db) so a fresh app runs with no database
+// setup. Production validation only refuses an empty DATABASE_URL,
+// so flipping APP_ENV=production keeps that local sqlite file
+// unless the operator sets a real DATABASE_URL. That is a starter
+// convenience, not a production recommendation: a local file does
+// not survive ephemeral or multi-instance deploys. Tightening
+// validation to refuse the sqlite default in production is an
+// owner decision that has not been taken.
 
 pub struct Config {
     pub app_name: str,
     pub env: str,
     pub port: u64,
+    pub database_url: str,
+    pub session_secret: str,
+}
+
+pub struct EnvEntry {
+    pub key: str,
+    pub value: str,
 }
 
 pub fn default_config() -> Config {
-    Config { app_name: "__NAME__", env: "development", port: 3000 }
+    Config {
+        app_name: "__NAME__",
+        env: "development",
+        port: 3000,
+        database_url: "",
+        session_secret: "",
+    }
 }
 
 pub fn parse_port(text: str, fallback: u64) -> u64 {
-    let port = std.num.parse_u64(text) ?? fallback
+    let port = std.num.parse_u64(text.trim()) ?? fallback
     if port == 0 || port > 65535 {
         fallback
     } else {
@@ -253,13 +328,215 @@ pub fn parse_port(text: str, fallback: u64) -> u64 {
     }
 }
 
-pub fn config_from_env() -> Config needs { std.sys.Env } {
+pub fn lower_ascii(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 65 && c <= 90 {
+            out.push("abcdefghijklmnopqrstuvwxyz"[c - 65..c - 64].clone())
+            i = i + 1
+        } else if c < 128 {
+            out.push(text[i..i + 1].clone())
+            i = i + 1
+        } else {
+            // Copy the whole UTF-8 character: slicing inside it traps.
+            let width = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+            let end = if i + width <= text.len() { i + width } else { text.len() }
+            out.push(text[i..end].clone())
+            i = end
+        }
+    }
+    move out
+}
+
+// A secret is weak when it is missing, short, a known public
+// placeholder in any letter case, built from very few distinct
+// characters, or an exact repetition of a short unit. Real
+// secrets are at least 32 characters of generated randomness
+// (the scaffolder writes 64 hex characters).
+pub fn is_weak_secret(secret: str) -> bool {
+    let value = secret.trim()
+    if value.len() < 32 {
+        return true
+    }
+    let lowered = lower_ascii(value)
+    if lowered.contains("change-me")
+        || lowered.contains("placeholder")
+        || lowered.contains("example")
+        || lowered.contains("password")
+        || lowered.contains("secret") {
+        return true
+    }
+    let distinct: u64 = 0
+    let seen: Vec<u8> = []
+    let i: u64 = 0
+    while i < value.len() {
+        let byte = value.byte(i)
+        let known = false
+        for other in seen {
+            if other == byte {
+                known = true
+            }
+        }
+        if !known {
+            seen.push(byte)
+            distinct = distinct + 1
+        }
+        i = i + 1
+    }
+    if distinct < 10 {
+        return true
+    }
+    let period: u64 = 1
+    while period <= 16 && period * 2 <= value.len() {
+        let repeats = true
+        let j = period
+        while j < value.len() {
+            if value.byte(j) != value.byte(j % period) {
+                repeats = false
+            }
+            j = j + 1
+        }
+        if repeats {
+            return true
+        }
+        period = period + 1
+    }
+    false
+}
+
+// Production detection fails closed on spelling variants: any
+// letter case of "production", and the common "prod" alias,
+// count as production. Anything else is a development-style
+// environment that only warns about a weak secret.
+pub fn is_production(config: Config) -> bool {
+    let env = lower_ascii(config.env.trim())
+    env == "production" || env == "prod"
+}
+
+// Fail closed in production: a placeholder or short secret, or a
+// missing database URL, is an error there. In development the
+// caller warns loudly instead (see main.blood). Note the
+// deliberate limit above: a non-empty DATABASE_URL passes,
+// including the generated local sqlite default.
+pub fn validate_config(config: Config) -> Result<Config, str> {
+    if is_production(config) {
+        if is_weak_secret(config.session_secret) {
+            return .Err("SESSION_SECRET is missing, short, or a placeholder: set a real generated secret of at least 32 characters before deploying")
+        }
+        if config.database_url.trim().is_empty() {
+            return .Err("DATABASE_URL is empty: set it before deploying")
+        }
+    }
+    .Ok(config.clone())
+}
+
+// Parse .env text: blank lines and # comments are skipped, an
+// optional "export " prefix is accepted, values may be single- or
+// double-quoted, and a later duplicate key wins within the file.
+// Lines without "=" are ignored, never guessed at. Keys are
+// trimmed; unquoted values are trimmed too.
+pub fn parse_env_text(raw_text: str) -> Vec<EnvEntry> {
+    // A UTF-8 byte-order mark (Windows editors add one) must not
+    // silently swallow the first key: APP_ENV=production behind a
+    // BOM still counts as production.
+    let text = if raw_text.starts_with("\u{feff}") {
+        raw_text[3..raw_text.len()].clone()
+    } else {
+        raw_text.clone()
+    }
+    let entries: Vec<EnvEntry> = []
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.byte(0) == 35 {
+            continue
+        }
+        let body = if line.starts_with("export ")
+            || line.starts_with("export\t") {
+            line[7..line.len()].trim()
+        } else {
+            line.clone()
+        }
+        let eq = match try body.find("=") {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let key = body[0..eq].trim()
+        if key.is_empty() {
+            continue
+        }
+        let value = body[eq + 1..body.len()].trim()
+        let unquoted = if value.len() >= 2
+            && ((value.byte(0) == 34 && value.byte(value.len() - 1) == 34)
+                || (value.byte(0) == 39 && value.byte(value.len() - 1) == 39)) {
+            value[1..value.len() - 1].clone()
+        } else {
+            value.clone()
+        }
+        entries.push(EnvEntry { key: key.clone(), value: unquoted })
+    }
+    move entries
+}
+
+fn apply_entry(config: Config, key: str, value: str) -> Config {
+    let out = config.clone()
+    let trimmed = value.trim()
+    if key == "APP_NAME" && !trimmed.is_empty() {
+        out.app_name = trimmed.clone()
+    } else if key == "APP_ENV" && !trimmed.is_empty() {
+        out.env = trimmed.clone()
+    } else if key == "PORT" && !trimmed.is_empty() {
+        out.port = parse_port(trimmed, out.port)
+    } else if key == "DATABASE_URL" {
+        out.database_url = trimmed.clone()
+    } else if key == "SESSION_SECRET" {
+        out.session_secret = trimmed.clone()
+    }
+    move out
+}
+
+// Defaults overlaid with parsed .env entries, in file order.
+pub fn config_from_entries(entries: Vec<EnvEntry>) -> Config {
     let config = default_config()
-    config.app_name = std.sys.Env.var("APP_NAME") ?? config.app_name
-    config.env = std.sys.Env.var("APP_ENV") ?? config.env
-    let port_text = std.sys.Env.var("PORT") ?? "3000"
-    config.port = parse_port(port_text, config.port)
+    for entry in entries {
+        config = apply_entry(config, entry.key, entry.value)
+    }
     move config
+}
+
+pub fn config_from_env_text(text: str) -> Config {
+    config_from_entries(parse_env_text(text))
+}
+
+// Process environment overlaid on top of a base config. Empty or
+// whitespace-only variables do not clobber a real value, except
+// that an explicitly empty secret or database URL clears it (and
+// production validation then refuses to run).
+pub fn overlay_process_env(config: Config) -> Config needs { std.sys.Env } {
+    let out = config.clone()
+    for key in ["APP_NAME", "APP_ENV", "PORT", "DATABASE_URL", "SESSION_SECRET"] {
+        let value = std.sys.Env.var(key)
+        if value is .Some(v) {
+            out = apply_entry(out, key, v)
+        }
+    }
+    move out
+}
+
+pub fn config_from_env() -> Config needs { std.sys.Env } {
+    overlay_process_env(default_config())
+}
+
+// Load a .env file when it exists (a missing file is not an
+// error), then let the process environment win over it.
+pub fn config_from_dotenv(path: str) -> Config needs { std.sys.Env, std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => ""
+    }
+    overlay_process_env(config_from_env_text(text))
 }
 "#)
 }
@@ -292,13 +569,26 @@ pub fn dispatch(method: str, path: str) -> Response {
 fn main_full_file() -> PlannedFile {
     file("main.blood", r#"namespace __PKG__
 
-// Entry point for __NAME__. Loads config, prints the route table,
-// and dispatches a few sample requests through the middleware layer
-// so a fresh skeleton does something visible; wire dispatch() into
-// your HTTP layer when you add one.
+// Entry point for __NAME__. Loads config (.env file, then the
+// process environment), refuses to run in production with a weak
+// or placeholder secret, warns loudly about one in development,
+// prints the route table, and dispatches a few sample requests
+// through the middleware layer so a fresh skeleton does something
+// visible; wire dispatch() into your HTTP layer when you add one.
+// The secret itself is never printed.
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let config = config_from_env()
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let config = config_from_dotenv(".env")
+    match validate_config(config) {
+        .Ok(_) => {},
+        .Err(m) => {
+            std.sys.Stdio.eprintln("error: ${m}")
+            fail std.sys.IoError { kind: .Invalid, path: "config" }
+        }
+    }
+    if is_weak_secret(config.session_secret) {
+        std.sys.Stdio.eprintln("WARNING: SESSION_SECRET is missing, short, or a placeholder. Set a real generated secret in .env before deploying; never deploy the .env.example value.")
+    }
     std.sys.Stdio.write_out("${config.app_name} (${config.env}) on port ${config.port}\n\nRoutes:\n")?
     for route in routes() {
         std.sys.Stdio.write_out("  ${route.method} ${route.path} -> ${route.handler}\n")?
@@ -325,6 +615,8 @@ test "pages render the app name" {
     assert home_page().contains("__NAME__")
     assert about_page().contains("About")
     assert not_found_page("/nope").contains("/nope")
+    assert not_found_page("/<script>").contains("&lt;script&gt;")
+    assert !not_found_page("/<script>").contains("<script>")
 }
 "#)
 }
@@ -343,6 +635,8 @@ test "pages render the app name" {
     assert home_page().contains("__NAME__")
     assert about_page().contains("About")
     assert not_found_page("/nope").contains("/nope")
+    assert not_found_page("/<script>").contains("&lt;script&gt;")
+    assert !not_found_page("/<script>").contains("<script>")
 }
 
 test "health handler reports ok" {
@@ -366,6 +660,8 @@ test "unknown path is a json 404" {
 
 test "json escaping covers quotes and newlines" {
     assert json_escape("a\"b\nc") == "a\\\"b\\nc"
+    assert json_escape("a\u{1}b") == "a\\u0001b"
+    assert json_escape("café") == "café"
 }
 "#)
 }
@@ -385,6 +681,12 @@ test "pages render through the layout" {
     assert home_page().contains("/public/style.css")
     assert about_page().contains("About")
     assert not_found_page("/nope").contains("/nope")
+    assert not_found_page("/<script>").contains("&lt;script&gt;")
+    assert !not_found_page("/<script>").contains("<script>")
+    assert layout("</title><script>alert(1)</script>", "x")
+        .contains("&lt;/title&gt;&lt;script&gt;")
+    assert !layout("</title><script>alert(1)</script>", "x")
+        .contains("</title><script>")
 }
 
 test "health handler reports ok" {
@@ -406,13 +708,76 @@ test "unknown path is a json 404" {
     assert response.body.contains("not found")
 }
 
+test "json escaping covers quotes, controls, and utf-8" {
+    assert json_escape("a\"b\nc") == "a\\\"b\\nc"
+    assert json_escape("a\u{1}b") == "a\\u0001b"
+    assert json_escape("café") == "café"
+}
+
 test "config defaults and port parsing" {
     let config = default_config()
     assert config.app_name == "__NAME__"
     assert config.port == 3000
+    assert config.database_url == ""
+    assert config.session_secret == ""
     assert parse_port("8080", 3000) == 8080
+    assert parse_port(" 8080 ", 3000) == 8080
     assert parse_port("nope", 3000) == 3000
+    assert parse_port("0", 3000) == 3000
     assert parse_port("99999", 3000) == 3000
+    assert parse_port("", 3000) == 3000
+}
+
+test "env text parsing covers quotes, export, comments, duplicates" {
+    let text = "\u{23} comment\n\nAPP_NAME=demo\nexport PORT=8080\nDATABASE_URL=\"sqlite://./app.db\"\nSESSION_SECRET='a-real-secret-value-that-is-long-enough'\nAPP_NAME=renamed\nNO_EQUALS_LINE\nEMPTY=\nUNKNOWN_KEY=ignored\n"
+    let config = config_from_env_text(text)
+    assert config.app_name == "renamed"
+    assert config.port == 8080
+    assert config.database_url == "sqlite://./app.db"
+    assert config.session_secret == "a-real-secret-value-that-is-long-enough"
+    assert config.env == "development"
+    let blank = config_from_env_text("APP_NAME=  \nPORT=\nAPP_ENV= production \n")
+    assert blank.app_name == "__NAME__"
+    assert blank.port == 3000
+    assert blank.env == "production"
+}
+
+test "production refuses placeholder, short, and missing secrets" {
+    let weak = config_from_env_text("APP_ENV=production\nDATABASE_URL=sqlite://./app.db\nSESSION_SECRET=change-me-in-production\n")
+    assert is_weak_secret(weak.session_secret)
+    assert validate_config(weak) is .Err(_)
+    let short = config_from_env_text("APP_ENV=production\nDATABASE_URL=sqlite://./app.db\nSESSION_SECRET=short\n")
+    assert validate_config(short) is .Err(_)
+    let missing = config_from_env_text("APP_ENV=production\nDATABASE_URL=sqlite://./app.db\n")
+    assert validate_config(missing) is .Err(_)
+    let no_db = config_from_env_text("APP_ENV=production\nSESSION_SECRET=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\n")
+    assert validate_config(no_db) is .Err(_)
+    let good = config_from_env_text("APP_ENV=production\nDATABASE_URL=sqlite://./app.db\nSESSION_SECRET=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\n")
+    assert !is_weak_secret(good.session_secret)
+    assert validate_config(good) is .Ok(_)
+    let dev = config_from_env_text("SESSION_SECRET=change-me-in-production\n")
+    assert validate_config(dev) is .Ok(_)
+}
+
+test "production spelling variants and weak secret shapes fail closed" {
+    for env_name in ["Production", "PRODUCTION", "prod", " Prod "] {
+        let cfg = config_from_env_text("APP_ENV=${env_name}\nDATABASE_URL=sqlite://./app.db\nSESSION_SECRET=change-me-in-production\n")
+        assert is_production(cfg)
+        assert validate_config(cfg) is .Err(_)
+    }
+    assert is_weak_secret("CHANGE-ME-IN-PRODUCTION-0123456789")
+    assert is_weak_secret("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert is_weak_secret("0123456789abcdef0123456789abcdef")
+    assert is_weak_secret("passwordpasswordpasswordpassword")
+    assert !is_weak_secret("a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8")
+}
+
+test "env text parsing survives a byte-order mark and export tab" {
+    let bom = config_from_env_text("\u{feff}APP_ENV=production\nSESSION_SECRET=change-me-in-production\nDATABASE_URL=sqlite://./app.db\n")
+    assert is_production(bom)
+    assert validate_config(bom) is .Err(_)
+    let tabbed = config_from_env_text("export\tPORT=9090\n")
+    assert tabbed.port == 9090
 }
 
 test "middleware formats request lines and headers" {
@@ -480,7 +845,7 @@ pub fn template_files(template: Template) -> Vec<PlannedFile> {
             ),
         ],
         .Full => [
-            package_file(".Env, .Stdio"),
+            package_file(".Env, .Fs, .Stdio"),
             main_full_file(),
             routes_file(),
             pages_full_file(),
@@ -489,13 +854,16 @@ pub fn template_files(template: Template) -> Vec<PlannedFile> {
             config_file(),
             middleware_file(),
             tests_full_file(),
-            env_file("DATABASE_URL=sqlite://./app.db\nSESSION_SECRET=change-me-in-production\n"),
+            env_file("# DATABASE_URL defaults to a local sqlite file: a deliberate\n# starter decision so the app runs with no database setup.\n# Production validation only refuses an empty URL, so set a real DATABASE_URL\n# before deploying to production unless local sqlite is intended.\nDATABASE_URL=sqlite://./app.db
+# WARNING: placeholder, not a secret. Replace it in .env; never deploy this value.
+SESSION_SECRET=change-me-in-production
+"),
             gitignore_file(),
             style_file(),
             script_file(),
             readme_file(
                 "- `main.blood` — entry point with sample dispatches\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages with a shared layout\n- `models.blood` — domain records and JSON encoding\n- `handlers.blood` — pure method-and-path request handlers\n- `config.blood` — environment configuration with defaults\n- `middleware.blood` — request logging and response headers\n- `public/` — static stylesheet and script\n- `tests.blood` — route, page, handler, and config tests\n- `.env.example` — environment variables\n",
-                "Handlers are pure functions from method and path to a response,\nso they test without a server and mount behind any HTTP layer.\nSet a real `SESSION_SECRET` in `.env` before deploying.\n\n",
+                "Handlers are pure functions from method and path to a response,\nso they test without a server and mount behind any HTTP layer.\n\nThe scaffolder wrote a real random `SESSION_SECRET` to `.env`\n(gitignored, mode 0600): never commit or share that file.\n`.env.example` holds only a public placeholder, and the app\nrefuses to run in production with a placeholder, short, or\nmissing secret. Config reads `.env`, then the process\nenvironment, which wins.\n\nDATABASE_URL in `.env` defaults to a local sqlite file\n(`sqlite://./app.db`): a deliberate starter decision so the app\nruns with no database setup. Production validation only refuses\nan empty DATABASE_URL, so set a real DATABASE_URL before\ndeploying to production unless local sqlite is really intended\n(it does not survive ephemeral or multi-instance deploys).\n\n",
             ),
         ],
     }

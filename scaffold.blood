@@ -12,7 +12,49 @@ namespace create_bloodstack
 //     planned file can never land outside the target directory.
 //   * The parent directory (--dir) is chosen by the person running the
 //     command; the target is always exactly one segment below it.
-//   * An existing non-empty target directory is never overwritten.
+//     Every existing component of the parent chain must be a real
+//     directory: a symlinked ancestor (the parent itself, or any
+//     component above it, including one before a ".." segment) is
+//     refused, because writing through it would land outside the
+//     chain the caller spelled. Missing components are created one
+//     by one, exclusively, and rolled back if the run then fails.
+//     Pass the resolved path if a parent symlink is intentional.
+//   * An existing non-empty target directory is never overwritten,
+//     and a symlinked target is refused outright: writing through it
+//     would land outside the parent the caller chose.
+//   * The skeleton is written into an exclusively created staging
+//     sibling (.<name>.create-bloodstack-staging) and renamed onto
+//     the target only when complete, so the target only ever
+//     appears whole: a failure rolls the staging directory back,
+//     and a kill mid-write (no cleanup can run) leaves at most the
+//     clearly named staging directory -- never a partial target
+//     blocking a retry. The next run steps around a leftover
+//     staging directory instead of deleting or reusing it; inspect
+//     and remove leftovers yourself (a leftover from a kill after
+//     the .env write can hold a secret: delete it or rotate).
+//   * Writes are exclusive-create (O_CREAT|O_EXCL via OpenHow
+//     .CreateNew) after re-statting the staging directory and the
+//     file's parent chain before every file, so a symlink or file
+//     planted at a planned path -- before the run or raced in
+//     during it -- fails the write instead of being followed or
+//     truncated. Without a dirfd/openat API an ancestor above the
+//     target swapped in the final instant before open or rename
+//     cannot be fully excluded; the re-stat narrows that window,
+//     the chain and the target itself are checked, and rename onto
+//     a symlink or non-empty directory fails in the kernel.
+//   * The full template's SESSION_SECRET is generated from the
+//     operating system (std.sys.Random, 32 bytes, hex) into a
+//     gitignored .env created mode 0600. It is never printed. The
+//     .env.example placeholder is a loud non-secret that the
+//     generated config refuses in production. The writer always
+//     writes .env last (after a preflight of every planned path),
+//     and a partway failure rolls back exactly the files and
+//     directories this run created -- identity-checked, so
+//     pre-existing user entries are never removed -- instead of
+//     stranding a secret in a partial directory.
+//   * User input echoed in error messages is sanitized first, so a
+//     name or option carrying terminal escape sequences cannot
+//     inject them into the caller's terminal or logs.
 
 @derive(Copy, Eq)
 pub enum Template {
@@ -54,7 +96,7 @@ pub fn version() -> str {
 }
 
 pub fn usage() -> str {
-    "create-bloodstack — scaffold a new application in pure Blood\n\nUsage:\n  create-bloodstack <name> [--template minimal|api|full] [--dir <parent>] [--dry-run]\n  create-bloodstack new <name> [options]\n  create-bloodstack --list-templates\n  create-bloodstack --help\n  create-bloodstack --version\n\nOptions:\n  --template <name>   minimal (default), api, or full; -t works too\n  --dir <parent>      create the app directory inside <parent> (default: .)\n  --dry-run           print every file that would be created, write nothing\n\nThe name is a single directory name: lowercase letters, digits and\nsingle hyphens, starting with a letter, for example my-app.\n"
+    "create-bloodstack — scaffold a new application in pure Blood\n\nUsage:\n  create-bloodstack <name> [--template minimal|api|full] [--dir <parent>] [--dry-run]\n  create-bloodstack new <name> [options]\n  create-bloodstack -- <name>\n  create-bloodstack --list-templates\n  create-bloodstack --help\n  create-bloodstack --version\n\nOptions:\n  --template <name>   minimal (default), api, or full; -t works too\n  --dir <parent>      create the app directory inside <parent> (default: .)\n  --dry-run           print every file that would be created, write nothing\n  --                  end of options: the next argument is the name\n\nEach valued option may be given once; duplicates are an error, not\nlast-one-wins. --help, --version, and --list-templates are validated\nagainst the whole command line, so a bad option errors in any order.\nThe name is a single directory name: lowercase letters, digits and\nsingle hyphens, starting with a letter, for example my-app.\n"
 }
 
 pub fn template_name(template: Template) -> str {
@@ -73,12 +115,35 @@ pub fn template_summary(template: Template) -> str {
     }
 }
 
+// Sanitize user input before echoing it in an error message: only
+// printable ASCII survives, everything else (escape sequences, other
+// control characters, non-ASCII bytes) becomes "?", and the result is
+// truncated so a huge argument cannot flood the terminal.
+pub fn display_safe(text: str) -> str {
+    let limit = if text.len() > 64 { 64 } else { text.len() }
+    let out = ""
+    let i: u64 = 0
+    while i < limit {
+        let c = text.byte(i)
+        if c >= 32 && c < 127 {
+            out.push(text[i..i + 1].clone())
+        } else {
+            out.push("?")
+        }
+        i = i + 1
+    }
+    if text.len() > 64 {
+        out.push("...")
+    }
+    move out
+}
+
 pub fn parse_template(text: str) -> Result<Template, str> {
     match text {
         "minimal" => .Ok(.Minimal),
         "api" => .Ok(.Api),
         "full" => .Ok(.Full),
-        _ => .Err("unknown template '${text}' (choose minimal, api, or full)"),
+        _ => .Err("unknown template '${display_safe(text)}' (choose minimal, api, or full)"),
     }
 }
 
@@ -90,11 +155,21 @@ pub fn package_name(name: str) -> str {
 }
 
 fn is_reserved(name: str) -> bool {
+    // Blood keywords that cannot name a namespace (verified against
+    // the compiler: loop, break, continue, self, const join the
+    // original list), CLI words, and the Windows device names Blood
+    // itself rejects as package names (con, prn, aux, nul, com0-9,
+    // lpt0-9): scaffolding any of these would generate an app that
+    // does not check.
     let words = [
-        "blood", "else", "enum", "fails", "false", "fn", "for", "help",
-        "if", "impl", "layer", "let", "main", "match", "move", "mut",
-        "namespace", "needs", "new", "package", "priv", "provide", "pub",
-        "return", "service", "std", "struct", "test", "true", "version",
+        "aux", "blood", "break", "com0", "com1", "com2", "com3", "com4",
+        "com5", "com6", "com7", "com8", "com9", "con", "const",
+        "continue", "else", "enum", "fails", "false", "fn", "for",
+        "help", "if", "impl", "layer", "let", "loop", "lpt0", "lpt1",
+        "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+        "main", "match", "move", "mut", "namespace", "needs", "new",
+        "nul", "package", "priv", "prn", "provide", "pub", "return",
+        "self", "service", "std", "struct", "test", "true", "version",
         "while",
     ]
     for word in words {
@@ -118,16 +193,16 @@ pub fn validate_name(name: str) -> Result<str, str> {
     if name.contains("/") || name.contains("\\") || name.contains("..")
         || name.contains(":") || name.starts_with(".")
         || name.starts_with("-") || name.starts_with("~") {
-        return .Err("name '${name}' is a path, not a single directory name: path separators and dot segments are not allowed")
+        return .Err("name '${display_safe(name)}' is a path, not a single directory name: path separators and dot segments are not allowed")
     }
     let first = name.byte(0)
     if first < 97 || first > 122 {
-        return .Err("name '${name}' must start with a lowercase letter")
+        return .Err("name '${display_safe(name)}' must start with a lowercase letter")
     }
     let last = name.byte(name.len() - 1)
     let last_ok = (last >= 97 && last <= 122) || (last >= 48 && last <= 57)
     if !last_ok {
-        return .Err("name '${name}' must end with a lowercase letter or digit")
+        return .Err("name '${display_safe(name)}' must end with a lowercase letter or digit")
     }
     let previous_hyphen = false
     let i: u64 = 0
@@ -135,16 +210,16 @@ pub fn validate_name(name: str) -> Result<str, str> {
         let c = name.byte(i)
         let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
         if !ok {
-            return .Err("name '${name}' may only contain lowercase letters, digits, and hyphens")
+            return .Err("name '${display_safe(name)}' may only contain lowercase letters, digits, and hyphens")
         }
         if c == 45 && previous_hyphen {
-            return .Err("name '${name}' may not contain consecutive hyphens")
+            return .Err("name '${display_safe(name)}' may not contain consecutive hyphens")
         }
         previous_hyphen = c == 45
         i = i + 1
     }
     if is_reserved(name) {
-        return .Err("name '${name}' is reserved: choose another name")
+        return .Err("name '${display_safe(name)}' is reserved: choose another name")
     }
     .Ok(package_name(name))
 }
@@ -192,19 +267,49 @@ pub fn target_dir(dir: str, name: str) -> str {
     }
 }
 
+// True when an absolute parent path resolves lexically to the
+// filesystem root, however it is spelled: "/", "//", "/.", and
+// "/tmp/.." all land the app at the root. Relative parents ("..",
+// "apps/..") are the caller's explicit choice and stay allowed.
+fn is_filesystem_root(dir: str) -> bool {
+    if !dir.starts_with("/") {
+        return false
+    }
+    let depth: u64 = 0
+    for segment in dir.split("/") {
+        if segment.is_empty() || segment == "." {
+            // separator runs and dot segments do not descend
+        } else if segment == ".." {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        } else {
+            depth = depth + 1
+        }
+    }
+    depth == 0
+}
+
 fn validate_dir(dir: str) -> Result<str, str> {
     if dir.is_empty() {
         return .Err("--dir needs a parent directory path")
     }
     let i: u64 = 0
     while i < dir.len() {
-        if dir.byte(i) < 32 {
+        let c = dir.byte(i)
+        if c < 32 || c == 127 {
             return .Err("--dir contains control characters")
         }
         i = i + 1
     }
-    if dir == "/" {
-        return .Err("--dir / would create the app at the filesystem root: choose a parent directory")
+    if is_filesystem_root(dir) {
+        return .Err("--dir '${display_safe(dir)}' would create the app at the filesystem root: choose a parent directory")
+    }
+    if dir == "~" || dir.starts_with("~/") {
+        // The shell expands an unquoted ~ before we ever see it, so
+        // a literal ~ here was quoted: creating a directory named
+        // "~" is never what was meant. Fail closed with the fix.
+        return .Err("--dir '${display_safe(dir)}' starts with a literal ~, which is not expanded: pass the full home path instead")
     }
     .Ok(dir.clone())
 }
@@ -241,33 +346,569 @@ fn parent_of(path: str) -> str {
     ""
 }
 
-fn write_plan(target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for file in files {
-        let full = "${target}/${file.path}"
-        let parent = parent_of(full)
-        if !parent.is_empty() {
-            std.sys.Fs.make_dir_all(parent)?
-        }
-        std.sys.write_text(full, file.contents)?
+// One filesystem entry this run created, with the identity the
+// kernel reported for it. Rollback removes an entry only while the
+// path still names that same entry, so a file or directory the
+// user (or a racer) put there instead is never deleted.
+struct Created {
+    path: str,
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    len: u64,
+    is_dir: bool,
+}
+
+fn created_of(path: str, is_dir: bool) -> Created needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => Created {
+            path: path.clone(),
+            dev: st.dev,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            len: st.len,
+            is_dir,
+        },
+        .Err(_) => Created {
+            path: path.clone(),
+            dev: 0,
+            inode: 0,
+            inode_hi: 0,
+            len: 0,
+            is_dir,
+        },
     }
 }
 
+fn same_entry(entry: Created, st: std.sys.Stat) -> bool {
+    // A zero recorded identity means stat failed right after the
+    // exclusive create; the entry was still provably ours at
+    // creation, and leaving a partial secret behind is worse than
+    // the narrow swap window this cannot distinguish.
+    (entry.dev == 0 && entry.inode == 0 && entry.inode_hi == 0)
+        || (st.dev == entry.dev && st.inode == entry.inode
+            && st.inode_hi == entry.inode_hi)
+}
+
+// Remove, in reverse creation order, only what this run created:
+// files first (the secret-bearing .env among them), then the
+// directories it created, and only while each is still the same
+// entry and (for directories) still empty. Pre-existing user
+// files and directories are never touched. Best effort: an entry
+// that was swapped or cannot be removed is left for the caller
+// to inspect, never forced.
+fn rollback(created_files: Vec<Created>, created_dirs: Vec<Created>)
+    needs { std.sys.Fs }
+{
+    let i = created_files.len()
+    while i > 0 {
+        i = i - 1
+        let entry = created_files[i].clone()
+        match try std.sys.Fs.stat(entry.path) {
+            .Ok(st) => {
+                if st.kind == .File && same_entry(entry, st)
+                    && st.len == entry.len {
+                    let _ = try std.sys.Fs.remove(entry.path)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let j = created_dirs.len()
+    while j > 0 {
+        j = j - 1
+        let entry = created_dirs[j].clone()
+        match try std.sys.Fs.stat(entry.path) {
+            .Ok(st) => {
+                if st.kind == .Dir && same_entry(entry, st) {
+                    let empty = match try std.sys.Fs.list(entry.path) {
+                        .Ok(entries) => entries.is_empty(),
+                        .Err(_) => false,
+                    }
+                    if empty {
+                        let _ = try std.sys.Fs.remove(entry.path)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+// Ensure `path` is a real directory: create it exclusively when it
+// is absent (create_dir fails when anything already stands there, a
+// symlink included), otherwise require the existing entry to be a
+// directory itself -- stat is lstat, so a symlink to a directory
+// answers .Symlink and is refused. Returns whether this call
+// created it, so rollback knows what it may remove.
+fn ensure_real_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let created = try {
+        std.sys.Fs.create_dir(path)?
+        true
+    } catch {
+        _ => false
+    }
+    if created {
+        return true
+    }
+    if std.sys.Fs.stat(path)?.kind != .Dir {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    false
+}
+
+// Every prefix of a path, in order: "apps/sub" -> ["apps",
+// "apps/sub"], "/tmp/x" -> ["/tmp", "/tmp/x"], "a/../b" ->
+// ["a", "a/..", "a/../b"]. Empty segments (repeated or trailing
+// slashes) contribute no prefix. Checking each prefix with lstat
+// is what catches a symlinked ancestor anywhere in the chain,
+// including one a ".." segment would otherwise hide: the kernel
+// resolves "a/link/.." physically, not lexically.
+fn chain_prefixes(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    for segment in path.split("/") {
+        if segment.is_empty() {
+            continue
+        }
+        prefix = if prefix.is_empty() {
+            segment.clone()
+        } else if prefix == "/" {
+            "/${segment}"
+        } else {
+            "${prefix}/${segment}"
+        }
+        out.push(prefix.clone())
+    }
+    if out.is_empty() && path.starts_with("/") {
+        out.push("/")
+    }
+    move out
+}
+
+// Require every component of `path` to already be a real
+// directory (lstat: a symlink to a directory is refused, as is a
+// file or a missing component).
+fn check_existing_chain(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for prefix in chain_prefixes(path) {
+        if std.sys.Fs.stat(prefix)?.kind != .Dir {
+            fail std.sys.IoError { kind: .Invalid, path: prefix.clone() }
+        }
+    }
+}
+
+// Dry-run variant: existing components must be real directories,
+// but the first missing component ends the check (nothing below
+// it can exist yet, and a dry run creates nothing).
+fn check_existing_prefixes(path: str) -> bool needs { std.sys.Fs } {
+    for prefix in chain_prefixes(path) {
+        let exists = match try std.sys.Fs.exists(prefix) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if !exists {
+            return true
+        }
+        let kind = match try std.sys.Fs.stat(prefix) {
+            .Ok(st) => st.kind,
+            .Err(_) => return false,
+        }
+        if kind != .Dir {
+            return false
+        }
+    }
+    true
+}
+
+// Create the missing components of a parent chain one by one,
+// exclusively, refusing any existing component that is not a real
+// directory (a symlinked ancestor included). Components this call
+// created are appended to `created` so the caller can roll them
+// back if the run later fails; on failure here the caller rolls
+// back whatever was already appended.
+fn ensure_parent_chain(dir: str, mut created: Vec<Created>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for prefix in chain_prefixes(dir) {
+        if ensure_real_dir(prefix)? {
+            created.push(created_of(prefix, true))
+        }
+    }
+}
+
+// Ensure every component of a planned file's parent directory
+// below `root` is a real directory, creating missing ones
+// exclusively. A symlinked intermediate component is refused
+// even when the final parent resolves to a directory through it.
+fn ensure_subdir_chain(root: str, rel_parent: str, mut created: Vec<Created>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let prefix = root.clone()
+    for segment in rel_parent.split("/") {
+        if segment.is_empty() {
+            continue
+        }
+        prefix = "${prefix}/${segment}"
+        if ensure_real_dir(prefix)? {
+            created.push(created_of(prefix, true))
+        }
+        if std.sys.Fs.stat(prefix)?.kind != .Dir {
+            fail std.sys.IoError { kind: .Invalid, path: prefix.clone() }
+        }
+    }
+}
+
+fn base_name(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    let i = trimmed.len()
+    while i > 0 {
+        i = i - 1
+        if trimmed.byte(i) == 47 {
+            return trimmed[i + 1..trimmed.len()].clone()
+        }
+    }
+    trimmed.clone()
+}
+
+// Write one new file with exclusive create: a file, directory, or
+// symlink (dangling included) already standing at `full` -- planted
+// before the run or raced in after the caller's checks -- makes the
+// open fail instead of being followed or truncated. The generated
+// .env (which holds a real secret in the full template) is created
+// mode 0600; other files take the default mode. A write that fails
+// partway removes the partial file it created (identity-checked),
+// so a truncated secret never survives a failed scaffold.
+fn write_new_file(full: str, contents: str, private_file: bool) -> Created
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let fd = if private_file {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(full), .CreateNew, 384u32)?
+    } else {
+        std.sys.Fs.open(full, .CreateNew)?
+    }
+    let written = match try std.sys.Fs.write_all(fd, std.bytes.of_str(contents)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    // Flush to stable storage before the file counts as written,
+    // so a power loss cannot leave a renamed skeleton whose .env
+    // (or any file) is silently empty or truncated.
+    let written = written && match try std.sys.Fs.sync(fd, .Stable) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let identity = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => Created {
+            path: full.clone(),
+            dev: st.dev,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            len: st.len,
+            is_dir: false,
+        },
+        .Err(_) => Created {
+            path: full.clone(),
+            dev: 0,
+            inode: 0,
+            inode_hi: 0,
+            len: 0,
+            is_dir: false,
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let verified = written && match try std.sys.Fs.stat(full) {
+        .Ok(st) => st.kind == .File && same_entry(identity, st)
+            && st.len == identity.len,
+        .Err(_) => false,
+    }
+    if !verified {
+        // Remove only the partial file this call created. If the
+        // path now names a different entry, it is not ours: leave
+        // it alone (our unlinked inode is freed with the fd).
+        match try std.sys.Fs.stat(full) {
+            .Ok(st) => {
+                if st.kind == .File && same_entry(identity, st) {
+                    let _ = try std.sys.Fs.remove(full)
+                }
+            }
+            .Err(_) => {}
+        }
+        fail std.sys.IoError { kind: .Invalid, path: full.clone() }
+    }
+    move identity
+}
+
+fn write_plan_inner(
+    staging: str,
+    files: Vec<PlannedFile>,
+    mut created_files: Vec<Created>,
+    mut created_dirs: Vec<Created>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        // Re-stat before every write: if the staging directory was
+        // swapped for a symlink (or anything else) since it was
+        // created, stop instead of writing through it.
+        if std.sys.Fs.stat(staging)?.kind != .Dir {
+            fail std.sys.IoError { kind: .Invalid, path: staging.clone() }
+        }
+        let rel_parent = parent_of(file.path)
+        if !rel_parent.is_empty() {
+            ensure_subdir_chain(staging, rel_parent, mut created_dirs)?
+        }
+        let full = "${staging}/${file.path}"
+        // Never write through or over anything already standing at a
+        // planned file path (a planted symlink included). This check
+        // gives the clear refusal; the exclusive create in
+        // write_new_file is the kernel guard for a plant raced in
+        // after it.
+        if std.sys.Fs.exists(full)? {
+            fail std.sys.IoError { kind: .Invalid, path: full.clone() }
+        }
+        created_files.push(write_new_file(
+            full, file.contents, file.path == ".env",
+        )?)
+    }
+}
+
+// The staging sibling for a target: same parent (so the final
+// rename stays on one filesystem), clearly named, hidden. A
+// leftover from a killed run is stepped around with a numeric
+// suffix, never deleted or reused -- it may hold a secret.
+fn staging_candidate(target: str, attempt: u64) -> str {
+    let parent = parent_of(target)
+    let leaf = if attempt == 0 {
+        ".${base_name(target)}.create-bloodstack-staging"
+    } else {
+        ".${base_name(target)}.create-bloodstack-staging-${attempt}"
+    }
+    if parent.is_empty() {
+        leaf.clone()
+    } else {
+        "${parent}/${leaf}"
+    }
+}
+
+// Write the plan, or leave nothing of this run behind.
+//
+// Order, staging, and rollback are the secret-safety contract:
+//   * Every planned path is re-checked as a safe relative path
+//     here, not only in plan(): the writer itself refuses a path
+//     that would land outside the staging directory.
+//   * Preflight first: a symlinked ancestor, a target that is not
+//     absent-or-empty, or a planned path already occupied fails
+//     before any file is written.
+//   * Files are written into an exclusively created staging
+//     sibling and renamed onto the target only when complete, so
+//     a kill mid-write leaves no partial target (at most the
+//     staging directory, stepped around by the next run) and a
+//     failure rolls the staging directory back entirely.
+//   * The secret-bearing .env is always written last, whatever
+//     order the caller handed the plan in, so an earlier failure
+//     or kill cannot strand a secret in a partial directory.
+//   * Any failure after writes began rolls back exactly the files
+//     and directories this run created (identity-checked, reverse
+//     order); pre-existing user entries are never removed.
+fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = trim_trailing_slashes(raw_target)
+    if target.is_empty() || target == "." || is_filesystem_root(target) {
+        fail std.sys.IoError { kind: .Invalid, path: raw_target.clone() }
+    }
+    // Stable partition: everything else first, .env last. A
+    // duplicated or unsafe planned path is refused up front.
+    let ordered: Vec<PlannedFile> = []
+    let secret_files: Vec<PlannedFile> = []
+    for file in files {
+        if !is_safe_rel_path(file.path) {
+            fail std.sys.IoError {
+                kind: .Invalid,
+                path: "${target}/${file.path}",
+            }
+        }
+        for other in ordered {
+            if other.path == file.path {
+                fail std.sys.IoError {
+                    kind: .Invalid,
+                    path: "${target}/${file.path}",
+                }
+            }
+        }
+        for other in secret_files {
+            if other.path == file.path {
+                fail std.sys.IoError {
+                    kind: .Invalid,
+                    path: "${target}/${file.path}",
+                }
+            }
+        }
+        if file.path == ".env" {
+            secret_files.push(PlannedFile {
+                path: file.path.clone(),
+                contents: file.contents.clone(),
+            })
+        } else {
+            ordered.push(PlannedFile {
+                path: file.path.clone(),
+                contents: file.contents.clone(),
+            })
+        }
+    }
+    for file in secret_files {
+        ordered.push(PlannedFile {
+            path: file.path.clone(),
+            contents: file.contents.clone(),
+        })
+    }
+    // Preflight against what already stands on disk: every
+    // ancestor of the target must be a real directory (a
+    // symlinked ancestor is refused, not written through), the
+    // target itself absent or an empty real directory, and no
+    // planned path or parent component already occupied.
+    let parent = parent_of(target)
+    if !parent.is_empty() {
+        check_existing_chain(parent)?
+    }
+    if std.sys.Fs.exists(target)? {
+        if std.sys.Fs.stat(target)?.kind != .Dir
+            || !std.sys.Fs.list(target)?.is_empty() {
+            fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+        }
+    }
+    for file in ordered {
+        let full = "${target}/${file.path}"
+        let rel_parent = parent_of(file.path)
+        if !rel_parent.is_empty() {
+            let prefix = target.clone()
+            for segment in rel_parent.split("/") {
+                prefix = "${prefix}/${segment}"
+                if std.sys.Fs.exists(prefix)?
+                    && std.sys.Fs.stat(prefix)?.kind != .Dir {
+                    fail std.sys.IoError {
+                        kind: .Invalid,
+                        path: prefix.clone(),
+                    }
+                }
+            }
+        }
+        if std.sys.Fs.exists(full)? {
+            fail std.sys.IoError { kind: .Invalid, path: full.clone() }
+        }
+    }
+    // Claim a staging sibling exclusively. An existing candidate
+    // (a killed run's leftover, or a plant) is stepped around,
+    // never removed or written into; exhausting the attempts
+    // fails closed.
+    let staging = ""
+    let attempt: u64 = 0
+    while attempt < 100 && staging.is_empty() {
+        let candidate = staging_candidate(target, attempt)
+        let made = try {
+            std.sys.Fs.create_dir(candidate)?
+            true
+        } catch {
+            _ => false
+        }
+        if made {
+            staging = candidate.clone()
+        } else if !std.sys.Fs.exists(candidate)? {
+            fail std.sys.IoError { kind: .Invalid, path: candidate.clone() }
+        }
+        attempt = attempt + 1
+    }
+    if staging.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+    }
+    let created_files: Vec<Created> = []
+    let created_dirs: Vec<Created> = []
+    created_dirs.push(created_of(staging, true))
+    let staging_identity = created_dirs[0].clone()
+    let done = try {
+        write_plan_inner(
+            staging, ordered, mut created_files, mut created_dirs,
+        )?
+        // Re-check the landing spot and the staging identity
+        // before the rename: a target planted or swapped in
+        // meanwhile (symlink, file, non-empty directory) refuses,
+        // and rename itself fails onto any of those in the kernel.
+        if !parent.is_empty() {
+            check_existing_chain(parent)?
+        }
+        if std.sys.Fs.exists(target)?
+            && (std.sys.Fs.stat(target)?.kind != .Dir
+                || !std.sys.Fs.list(target)?.is_empty()) {
+            fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+        }
+        let staging_stat = std.sys.Fs.stat(staging)?
+        if staging_stat.kind != .Dir
+            || !same_entry(staging_identity, staging_stat) {
+            fail std.sys.IoError { kind: .Invalid, path: staging.clone() }
+        }
+        std.sys.Fs.rename(staging, target)?
+        true
+    } catch {
+        _ => false
+    }
+    if !done {
+        rollback(created_files, created_dirs)
+        fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+    }
+    // The rename landed; verify the target is the directory just
+    // written. A mismatch here means a swap in the final instant:
+    // report failure without removing anything (what stands there
+    // is no longer provably ours). Best-effort parent sync makes
+    // the rename itself durable.
+    if std.sys.Fs.stat(target)?.kind != .Dir {
+        fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+    }
+    let sync_parent = if parent.is_empty() { "." } else { parent.clone() }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sync_parent))
+}
+
+// Classify the target without following it: a symlink is reported as
+// such (stat does not follow), whether it points at an empty
+// directory, a file, or nothing at all.
 fn target_state(target: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(target)? {
         return "absent"
     }
-    let entries = try { std.sys.Fs.list(target)? } catch { _ => return "blocked" }
-    if entries.is_empty() {
-        "empty"
-    } else {
-        "occupied"
+    let kind = try { std.sys.Fs.stat(target)?.kind } catch { _ => return "blocked" }
+    match kind {
+        .Symlink => "symlink",
+        .Dir => {
+            let entries = try { std.sys.Fs.list(target)? } catch { _ => return "blocked" }
+            if entries.is_empty() {
+                "empty"
+            } else {
+                "occupied"
+            }
+        }
+        _ => "blocked",
     }
 }
 
+// The full template's real .env: a fresh 32-byte operating-system
+// secret, hex encoded. This file is gitignored in the generated app
+// and created mode 0600; the value is never printed or reported.
+// .env.example keeps a loud placeholder for documentation only.
+fn generated_env_file(name: str) -> Result<PlannedFile, str> needs { std.sys.Random } {
+    let entropy = match try std.sys.Random.bytes(32) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("could not generate a session secret from the operating system: nothing was written"),
+    }
+    if entropy.len() != 32 {
+        return .Err("could not generate a session secret from the operating system: nothing was written")
+    }
+    let secret = std.enc.hex_str(entropy)
+    .Ok(PlannedFile {
+        path: ".env",
+        contents: "# Generated by create-bloodstack. Contains a real secret:\n# never commit this file, never share it, rotate the secret if it leaks.\n# DATABASE_URL defaults to a local sqlite file (deliberate starter\n# decision): set a real DATABASE_URL before deploying to production\n# unless local sqlite is intended; validation only refuses empty.\nAPP_NAME=${name}\nAPP_ENV=development\nPORT=3000\nDATABASE_URL=sqlite://./app.db\nSESSION_SECRET=${secret}\n",
+    })
+}
+
 // Generate the skeleton, or only report the plan when dry_run is set.
-// A dry run performs validation and planning but writes nothing and
-// does not require the target to be absent.
-pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs } {
+// A dry run performs validation and planning (including refusing a
+// symlinked existing parent-chain component) but writes nothing,
+// draws no secret, and does not require the target to be absent.
+pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std.sys.Random } {
     let files = match plan(options.name, options.template) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -281,7 +922,14 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs } {
     for file in files {
         paths.push("${target}/${file.path}")
     }
+    if options.template == .Full {
+        paths.push("${target}/.env")
+    }
     if options.dry_run {
+        if !dir.is_empty() && dir != "."
+            && !check_existing_prefixes(dir) {
+            return .Err("parent directory '${dir}' has a component that is not a real directory (a symlinked ancestor is refused): pass the resolved parent path")
+        }
         return .Ok(Report {
             target,
             template: options.template,
@@ -289,14 +937,48 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs } {
             files: move paths,
         })
     }
+    // Create the parent chain component by component (refusing a
+    // symlinked ancestor instead of writing through it), tracking
+    // what this run created so a later failure rolls the chain
+    // back instead of stranding empty directories.
+    let created_parents: Vec<Created> = []
+    if !dir.is_empty() && dir != "." {
+        let made = try {
+            ensure_parent_chain(dir, mut created_parents)?
+            true
+        } catch {
+            _ => false
+        }
+        if !made {
+            rollback([], created_parents)
+            return .Err("could not create parent directory '${dir}': every existing component must be a real directory (a symlinked ancestor is refused, pass the resolved parent path)")
+        }
+    }
     let state = try { target_state(target)? } catch {
-        _ => return .Err("could not inspect target directory '${target}'")
+        _ => {
+            rollback([], created_parents)
+            return .Err("could not inspect target directory '${target}'")
+        }
     }
-    if state == "occupied" {
-        return .Err("target '${target}' already exists and is not empty: choose another name or --dir")
-    }
-    if state == "blocked" {
+    if state == "symlink" || state == "occupied" || state == "blocked" {
+        rollback([], created_parents)
+        if state == "symlink" {
+            return .Err("target '${target}' is a symlink: refusing to write through it, choose another name or --dir")
+        }
+        if state == "occupied" {
+            return .Err("target '${target}' already exists and is not empty: choose another name or --dir")
+        }
         return .Err("target '${target}' exists and is not a readable directory")
+    }
+    if options.template == .Full {
+        let env_file = match generated_env_file(options.name) {
+            .Ok(v) => v,
+            .Err(m) => {
+                rollback([], created_parents)
+                return .Err(m)
+            }
+        }
+        files.push(env_file)
     }
     let written = try {
         write_plan(target, files)?
@@ -305,7 +987,8 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs } {
         _ => false
     }
     if !written {
-        return .Err("writing '${target}' failed partway: check permissions and free space, then remove the partial directory before retrying")
+        rollback([], created_parents)
+        return .Err("writing '${target}' failed partway and the files created by this run were rolled back where possible: check permissions and free space, inspect anything that remains (a .${options.name}.create-bloodstack-staging directory beside the target may hold a secret in its .env: delete it or rotate the secret), then retry")
     }
     .Ok(Report {
         target,
@@ -327,25 +1010,57 @@ fn default_options() -> Options {
 
 // Parse command-line arguments (without the program name) into Options.
 // Pure and total: every bad input is an Err with a readable message.
+//
+// Deterministic in any order:
+//   * Each valued option (--template/-t, --dir, in space or = form)
+//     may appear once. A duplicate is an error, never silent
+//     last-one-wins. --dry-run and a repeated identical action flag
+//     are idempotent.
+//   * "--" ends option parsing; everything after it is positional,
+//     so "-- --help" is a (rejected) name, not a help request.
+//   * --help / --version / --list-templates do not short-circuit:
+//     the whole line is validated first, so an unknown option, a
+//     duplicate, or a bad template errors whether it comes before
+//     or after the action flag. Two different action flags conflict.
+//   * A valued option never swallows the next flag as its value:
+//     "--dir --dry-run" is an error, not a directory named
+//     --dry-run. Use --dir=<path> for a path starting with "-".
+//   * The optional "new" word is only the first argument, once.
 pub fn parse_args(args: Vec<str>) -> Result<Options, str> {
     let options = default_options()
     let i: u64 = 0
     let seen_name = false
+    let seen_template = false
+    let seen_dir = false
+    let seen_action = false
+    let end_of_options = false
     while i < args.len() {
         let arg = args[i].clone()
-        if arg == "--help" || arg == "-h" || arg == "help" {
-            options.action = .Help
-            return .Ok(move options)
-        } else if arg == "--version" || arg == "-V" || arg == "version" {
-            options.action = .Version
-            return .Ok(move options)
-        } else if arg == "--list-templates" || arg == "templates" {
-            options.action = .ListTemplates
-            return .Ok(move options)
-        } else if arg == "--dry-run" {
+        if !end_of_options && arg == "--" {
+            end_of_options = true
+        } else if !end_of_options && (arg == "--help" || arg == "-h" || arg == "help"
+            || arg == "--version" || arg == "-V" || arg == "version"
+            || arg == "--list-templates" || arg == "templates") {
+            let action = if arg == "--help" || arg == "-h" || arg == "help" {
+                Action.Help
+            } else if arg == "--version" || arg == "-V" || arg == "version" {
+                Action.Version
+            } else {
+                Action.ListTemplates
+            }
+            if seen_action && options.action != action {
+                return .Err("conflicting actions: pass only one of --help, --version, or --list-templates")
+            }
+            seen_action = true
+            options.action = action
+        } else if !end_of_options && arg == "--dry-run" {
             options.dry_run = true
-        } else if arg == "--template" || arg == "-t" {
-            if i + 1 >= args.len() {
+        } else if !end_of_options && (arg == "--template" || arg == "-t") {
+            if seen_template {
+                return .Err("duplicate option --template: pass it once")
+            }
+            seen_template = true
+            if i + 1 >= args.len() || args[i + 1].starts_with("-") {
                 return .Err("--template needs a value: minimal, api, or full")
             }
             i = i + 1
@@ -353,36 +1068,66 @@ pub fn parse_args(args: Vec<str>) -> Result<Options, str> {
                 .Ok(v) => v,
                 .Err(m) => return .Err(m),
             }
-        } else if arg.starts_with("--template=") {
+        } else if !end_of_options && arg.starts_with("--template=") {
+            if seen_template {
+                return .Err("duplicate option --template: pass it once")
+            }
+            seen_template = true
             options.template = match parse_template(arg[11..arg.len()].clone()) {
                 .Ok(v) => v,
                 .Err(m) => return .Err(m),
             }
-        } else if arg == "--dir" {
-            if i + 1 >= args.len() {
-                return .Err("--dir needs a parent directory path")
+        } else if !end_of_options && arg.starts_with("-t=") {
+            if seen_template {
+                return .Err("duplicate option --template: pass it once")
+            }
+            seen_template = true
+            options.template = match parse_template(arg[3..arg.len()].clone()) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+        } else if !end_of_options && arg == "--dir" {
+            if seen_dir {
+                return .Err("duplicate option --dir: pass it once")
+            }
+            seen_dir = true
+            if i + 1 >= args.len() || args[i + 1].starts_with("-") {
+                return .Err("--dir needs a parent directory path (use --dir=<path> for a path starting with -)")
             }
             i = i + 1
             options.dir = args[i].clone()
-        } else if arg.starts_with("--dir=") {
+        } else if !end_of_options && arg.starts_with("--dir=") {
+            if seen_dir {
+                return .Err("duplicate option --dir: pass it once")
+            }
+            seen_dir = true
             options.dir = arg[6..arg.len()].clone()
-        } else if arg == "new" && !seen_name {
+            if options.dir.is_empty() {
+                return .Err("--dir needs a parent directory path")
+            }
+        } else if !end_of_options && arg == "new" && i == 0 && !seen_name {
             // Optional subcommand word: create-bloodstack new my-app
-        } else if arg.starts_with("-") {
-            return .Err("unknown option '${arg}'")
+        } else if !end_of_options && arg.starts_with("-") && arg != "-" {
+            return .Err("unknown option '${display_safe(arg)}'")
         } else if seen_name {
-            return .Err("unexpected extra argument '${arg}': pass one app name")
+            return .Err("unexpected extra argument '${display_safe(arg)}': pass one app name")
         } else {
             options.name = arg.clone()
             seen_name = true
         }
         i = i + 1
     }
+    if seen_name {
+        match validate_name(options.name) {
+            .Ok(_) => {},
+            .Err(m) => return .Err(m),
+        }
+    }
+    if seen_action {
+        return .Ok(move options)
+    }
     if !seen_name {
         return .Err("pass an app name, for example: create-bloodstack my-app")
     }
-    match validate_name(options.name) {
-        .Ok(_) => .Ok(move options),
-        .Err(m) => .Err(m),
-    }
+    .Ok(move options)
 }

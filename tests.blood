@@ -172,7 +172,7 @@ test "plan substitutes name and package everywhere" {
 }
 
 test "dry run writes nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let report = match generate(opts("my-app", .Api, ".", true)) {
             .Ok(v) => v,
             .Err(m) => Report { target: m, template: .Minimal, dry_run: false, files: [] },
@@ -185,7 +185,7 @@ test "dry run writes nothing" {
 }
 
 test "generate writes the minimal skeleton" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let report = match generate(opts("my-app", .Minimal, ".", false)) {
             .Ok(v) => v,
             .Err(m) => Report { target: m, template: .Full, dry_run: true, files: [] },
@@ -208,7 +208,7 @@ test "generate writes the minimal skeleton" {
 }
 
 test "generate refuses an occupied target and keeps its files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("my-app")?
         std.sys.write_text("my-app/keep.txt", "keep me")?
         let result = generate(opts("my-app", .Minimal, ".", false))
@@ -219,7 +219,7 @@ test "generate refuses an occupied target and keeps its files" {
 }
 
 test "generate accepts an existing empty directory" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("apps/my-app")?
         let result = generate(opts("my-app", .Minimal, "apps", false))
         assert result is .Ok(_)
@@ -228,7 +228,7 @@ test "generate accepts an existing empty directory" {
 }
 
 test "generate rejects traversal before writing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
         for bad in ["../evil", "a/b", "..", "/abs"] {
             assert generate(opts(bad, .Full, ".", false)) is .Err(_)
         }
@@ -243,7 +243,7 @@ test "generate into a temp directory verifies every template" {
         let cases = [
             ("mini-app", Template.Minimal, 8u64),
             ("api-app", Template.Api, 10u64),
-            ("full-app", Template.Full, 14u64),
+            ("full-app", Template.Full, 15u64),
         ]
         for entry in cases {
             let report = match generate(opts(entry.0, entry.1, base, false)) {
@@ -286,10 +286,652 @@ test "dry run into a temp directory leaves it empty" {
             .Err(m) => Report { target: m, template: .Minimal, dry_run: false, files: [] },
         }
         assert report.dry_run
-        assert report.files.len() == 14
+        assert report.files.len() == 15
         assert !std.sys.Fs.exists("${base}/ghost-app")?
         let entries = std.sys.Fs.list(base)?
         assert entries.is_empty()
         })?
+    }
+}
+
+test "differential keyword and windows device names are reserved" {
+    // Blood keywords that cannot name a namespace, and Windows
+    // device names Blood rejects as package names: scaffolding any
+    // of these used to generate an app that does not check.
+    for bad in ["loop", "break", "continue", "self", "const",
+        "con", "prn", "aux", "nul", "com0", "com1", "com9",
+        "lpt0", "lpt1", "lpt9"] {
+        assert name_error(bad).contains("reserved")
+    }
+    // Near misses stay allowed: these check fine as namespaces.
+    for good in ["type", "trait", "clock", "con-app", "loop-app"] {
+        assert name_error(good) == ""
+    }
+}
+
+test "differential error messages sanitize terminal escapes" {
+    let esc = "\u{1b}"
+    assert !name_error("a${esc}[31mred").contains(esc)
+    assert !parse_error(["app", "--template", "../${esc}]8;;x"]).contains(esc)
+    assert !parse_error(["--${esc}[31mred"]).contains(esc)
+    assert !parse_error(["app", "extra${esc}[31m"]).contains(esc)
+    assert display_safe("a${esc}b\u{7}c") == "a?b?c"
+    assert display_safe("plain-name_1") == "plain-name_1"
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert display_safe(long).len() == 67
+    assert display_safe(long).ends_with("...")
+}
+
+test "differential root parent spellings are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for bad_dir in ["/", "//", "///", "/.", "/tmp/..", "/tmp/../",
+            "/a/b/../.."] {
+            assert generate(opts("app1", .Minimal, bad_dir, true)) is .Err(_)
+        }
+        // Absolute parents below the root and explicit relative
+        // parents remain the caller's choice.
+        for good_dir in ["/tmp", "/tmp/../tmp", "..", "../apps", "apps/.."] {
+            assert generate(opts("app1", .Minimal, good_dir, true)) is .Ok(_)
+        }
+        assert generate(opts("app1", .Minimal, "a\u{7f}b", true)) is .Err(_)
+    }
+}
+
+test "differential second generate refuses and keeps files" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert generate(opts("my-app", .Api, ".", false)) is .Ok(_)
+        let before = std.sys.Fs.read_text("my-app/package.blood")?
+        assert generate(opts("my-app", .Api, ".", false)) is .Err(_)
+        assert generate(opts("my-app", .Full, ".", false)) is .Err(_)
+        assert std.sys.Fs.read_text("my-app/package.blood")? == before
+        assert !std.sys.Fs.exists("my-app/config.blood")?
+    }
+}
+
+test "differential plan routes clone and pages escape" {
+    let files = match plan("my-app", .Full) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    assert files.len() == 14
+    for file in files {
+        if file.path == "routes.blood" {
+            assert file.contents.contains(".Some(route.clone())")
+        }
+        if file.path == "pages.blood" {
+            assert file.contents.contains("html_escape(path)")
+            assert file.contents.contains("html_escape(title)")
+        }
+        if file.path == "models.blood" {
+            assert file.contents.contains("\\u00")
+        }
+    }
+}
+
+test "differential symlinked target is refused, outside untouched" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-symlink", { base =>
+        let outside = "${base}/outside-empty"
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all("${base}/parent")?
+        std.sys.Fs.symlink(outside, "${base}/parent/my-app")?
+        let result = generate(opts("my-app", .Minimal, "${base}/parent", false))
+        assert result is .Err(_)
+        let entries = std.sys.Fs.list(outside)?
+        assert entries.is_empty()
+        // A dangling symlink target is refused too.
+        std.sys.Fs.symlink("${base}/ghost-dest", "${base}/parent/ghost-app")?
+        assert generate(opts("ghost-app", .Minimal, "${base}/parent", false)) is .Err(_)
+        assert !std.sys.Fs.exists("${base}/ghost-dest")?
+        })?
+    }
+}
+
+test "r2 duplicate valued options are errors, not last-one-wins" {
+    assert parse_error(["app1", "--template", "api", "--template", "full"]).contains("duplicate")
+    assert parse_error(["app1", "--template=api", "-t", "full"]).contains("duplicate")
+    assert parse_error(["app1", "-t=api", "--template", "api"]).contains("duplicate")
+    assert parse_error(["app1", "--dir", "a", "--dir", "b"]).contains("duplicate")
+    assert parse_error(["app1", "--dir=a", "--dir=b"]).contains("duplicate")
+    // Idempotent repeats stay allowed and deterministic.
+    let ok = match parse_args(["app1", "--dry-run", "--dry-run", "-t=api"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Full, "x", false),
+    }
+    assert ok.name == "app1"
+    assert ok.template == .Api
+    assert ok.dry_run
+}
+
+test "r2 double dash ends options" {
+    let ok = match parse_args(["--", "app1"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Full, "x", true),
+    }
+    assert ok.name == "app1"
+    assert !ok.dry_run
+    let trailing = match parse_args(["app1", "--dry-run", "--"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Full, "x", false),
+    }
+    assert trailing.name == "app1"
+    assert trailing.dry_run
+    // After --, flags are positional: a second one is an extra
+    // argument, and --help is a rejected name, not a help request.
+    assert parse_error(["--", "app1", "--dry-run"]) != ""
+    assert parse_error(["app1", "--", "extra"]) != ""
+    assert parse_error(["--", "--help"]) != ""
+    assert parse_error(["--"]) != ""
+}
+
+test "r2 action flags validate the whole line in any order" {
+    let cases: Vec<Vec<str>> = [["--help", "--unknown"], ["--unknown", "--help"],
+        ["--help", "app1", "--template", "bogus"],
+        ["app1", "--template", "bogus", "--help"],
+        ["--version", "--help"], ["--help", "--version"],
+        ["--list-templates", "--version"],
+        ["--help", "app1", "extra"], ["--help", "../evil"],
+        ["--help", "--template", "api", "--template", "full"]]
+    for args in cases {
+        assert parse_error(args) != ""
+    }
+    let help = match parse_args(["app1", "--help"]) {
+        .Ok(v) => v,
+        .Err(_) => opts("x", .Minimal, ".", false),
+    }
+    assert help.action == .Help
+    let help2 = match parse_args(["--help", "--help"]) {
+        .Ok(v) => v,
+        .Err(_) => opts("x", .Minimal, ".", false),
+    }
+    assert help2.action == .Help
+}
+
+test "r2 valued options never swallow the next flag" {
+    assert parse_error(["app1", "--dir", "--dry-run"]) != ""
+    assert parse_error(["app1", "--template", "--dry-run"]) != ""
+    assert parse_error(["app1", "--dir"]) != ""
+    assert parse_error(["app1", "--dir="]) != ""
+    assert parse_error(["app1", "--template="]) != ""
+    assert parse_error(["new", "new", "app1"]) != ""
+    let ok = match parse_args(["new", "app1", "--dir=-odd"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Full, "x", true),
+    }
+    assert ok.dir == "-odd"
+}
+
+test "r2 write plan refuses planted symlink and file paths" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let files = match plan("app1", .Minimal) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        // Planted symlink at the first planned path.
+        std.sys.write_text("outside.txt", "keep me")?
+        std.sys.Fs.make_dir_all("app1")?
+        std.sys.Fs.symlink("outside.txt", "app1/package.blood")?
+        let planted = try {
+            write_plan("app1", files)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !planted
+        assert std.sys.Fs.read_text("outside.txt")? == "keep me"
+        assert !std.sys.Fs.exists("app1/main.blood")?
+        // Planted regular file mid-plan is never truncated.
+        let files2 = match plan("app2", .Minimal) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        std.sys.Fs.make_dir_all("app2")?
+        std.sys.write_text("app2/main.blood", "keep me too")?
+        let planted2 = try {
+            write_plan("app2", files2)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !planted2
+        assert std.sys.Fs.read_text("app2/main.blood")? == "keep me too"
+    }
+}
+
+test "r2 write plan refuses symlinked target and subdir" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let files = match plan("app1", .Full) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        std.sys.Fs.make_dir_all("outside-empty")?
+        std.sys.Fs.symlink("outside-empty", "app1")?
+        let via_target = try {
+            write_plan("app1", files)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !via_target
+        let outside_entries = std.sys.Fs.list("outside-empty")?
+        assert outside_entries.is_empty()
+        // Symlink where the template subdirectory belongs.
+        let files2 = match plan("app2", .Full) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        std.sys.Fs.make_dir_all("app2")?
+        std.sys.Fs.symlink("outside-empty", "app2/public")?
+        let via_subdir = try {
+            write_plan("app2", files2)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !via_subdir
+        let outside_entries2 = std.sys.Fs.list("outside-empty")?
+        assert outside_entries2.is_empty()
+        assert !std.sys.Fs.exists("outside-empty/style.css")?
+    }
+}
+
+fn secret_of(env_text: str) -> str {
+    for line in env_text.split("\n") {
+        if line.starts_with("SESSION_SECRET=") {
+            return line[15..line.len()].clone()
+        }
+    }
+    ""
+}
+
+test "r2 full generates a real secret into gitignored env only" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let report = match generate(opts("full-app", .Full, ".", false)) {
+            .Ok(v) => v,
+            .Err(m) => Report { target: m, template: .Minimal, dry_run: true, files: [] },
+        }
+        assert report.files.len() == 15
+        assert has_path(report.files, "full-app/.env")
+        let env = std.sys.Fs.read_text("full-app/.env")?
+        let secret = secret_of(env)
+        assert secret.len() == 64
+        assert secret != "change-me-in-production"
+        let example = std.sys.Fs.read_text("full-app/.env.example")?
+        assert example.contains("WARNING")
+        assert example.contains("change-me-in-production")
+        assert !example.contains(secret)
+        let gitignore = std.sys.Fs.read_text("full-app/.gitignore")?
+        assert gitignore.contains(".env")
+        let config = std.sys.Fs.read_text("full-app/config.blood")?
+        assert config.contains("parse_env_text")
+        assert config.contains("validate_config")
+        assert config.contains("database_url")
+        assert !config.contains(secret)
+        // The pure plan carries no .env and no secret.
+        assert !has_path(plan_paths("full-app", .Full), ".env")
+    }
+    // Minimal and api generate no .env at all.
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert generate(opts("mini-app", .Minimal, ".", false)) is .Ok(_)
+        assert !std.sys.Fs.exists("mini-app/.env")?
+        assert generate(opts("api-app", .Api, ".", false)) is .Ok(_)
+        assert !std.sys.Fs.exists("api-app/.env")?
+    }
+}
+
+test "r2 live secrets differ between scaffolds" {
+    let first = ""
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        assert generate(opts("full-app", .Full, ".", false)) is .Ok(_)
+        first = secret_of(std.sys.Fs.read_text("full-app/.env")?)
+    }
+    let second = ""
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        assert generate(opts("full-app", .Full, ".", false)) is .Ok(_)
+        second = secret_of(std.sys.Fs.read_text("full-app/.env")?)
+    }
+    assert first.len() == 64
+    assert second.len() == 64
+    assert first != second
+}
+
+fn write_plan_fails(target: str, files: Vec<PlannedFile>) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        write_plan(target, files)?
+        true
+    } catch {
+        _ => false
+    }
+    !ok
+}
+
+test "r3 partway failure never leaves secret or partial files, planted user file kept" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // .env handed to write_plan first on purpose: the writer
+        // itself must order the secret last, not rely on callers.
+        let files: Vec<PlannedFile> = []
+        files.push(PlannedFile {
+            path: ".env",
+            contents: "SESSION_SECRET=fake-fragment-not-a-real-secret\n",
+        })
+        for file in match plan("app1", .Full) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        } {
+            files.push(PlannedFile { path: file.path.clone(), contents: file.contents.clone() })
+        }
+        std.sys.Fs.make_dir_all("app1/public")?
+        std.sys.write_text("app1/public/app.js", "user file, keep me")?
+        assert write_plan_fails("app1", files)
+        assert !std.sys.Fs.exists("app1/.env")?
+        assert !std.sys.Fs.exists("app1/package.blood")?
+        assert !std.sys.Fs.exists("app1/README.md")?
+        assert std.sys.Fs.read_text("app1/public/app.js")? == "user file, keep me"
+        // Pre-existing directories are the user's: they stay.
+        assert std.sys.Fs.exists("app1")?
+        assert std.sys.Fs.exists("app1/public")?
+    }
+}
+
+test "r3 failure after env write rolls back secret, user files and empty target kept" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // "blocker" is written as a file, then "blocker/child.txt"
+        // cannot be created under it: a partway failure that no
+        // preflight of existing paths can see, after .env exists.
+        let files: Vec<PlannedFile> = [
+            PlannedFile {
+                path: ".env",
+                contents: "SESSION_SECRET=fake-fragment-not-a-real-secret\n",
+            },
+            PlannedFile { path: "blocker", contents: "x\n" },
+            PlannedFile { path: "blocker/child.txt", contents: "y\n" },
+        ]
+        std.sys.Fs.make_dir_all("app2")?
+        std.sys.write_text("app2/keep.txt", "keep me")?
+        assert write_plan_fails("app2", files)
+        assert !std.sys.Fs.exists("app2/.env")?
+        assert !std.sys.Fs.exists("app2/blocker")?
+        assert std.sys.Fs.read_text("app2/keep.txt")? == "keep me"
+        assert std.sys.Fs.exists("app2")?
+    }
+}
+
+test "r3 rollback removes only directories it created" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let files: Vec<PlannedFile> = [
+            PlannedFile { path: "public/style.css", contents: "x\n" },
+            PlannedFile { path: "blocker", contents: "x\n" },
+            PlannedFile { path: "blocker/child.txt", contents: "y\n" },
+        ]
+        assert write_plan_fails("app3", files)
+        assert !std.sys.Fs.exists("app3")?
+        // A pre-existing empty target survives a failed write.
+        std.sys.Fs.make_dir_all("app4")?
+        let files2: Vec<PlannedFile> = [
+            PlannedFile { path: "public/style.css", contents: "x\n" },
+            PlannedFile { path: "blocker", contents: "x\n" },
+            PlannedFile { path: "blocker/child.txt", contents: "y\n" },
+        ]
+        assert write_plan_fails("app4", files2)
+        assert std.sys.Fs.exists("app4")?
+        let entries = std.sys.Fs.list("app4")?
+        assert entries.is_empty()
+    }
+}
+
+test "r3 production sqlite database default is a documented decision" {
+    // Behavior pinned, not silently changed: the generated .env /
+    // .env.example default DATABASE_URL to a local sqlite file and
+    // production validation only refuses an empty URL, so flipping
+    // APP_ENV=production keeps sqlite unless the operator sets a
+    // real DATABASE_URL. That decision must be stated where the
+    // operator will see it.
+    let files = match plan("app1", .Full) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let seen_example = false
+    let seen_config = false
+    let seen_readme = false
+    for file in files {
+        if file.path == ".env.example" {
+            seen_example = true
+            assert file.contents.contains("sqlite://./app.db")
+            assert file.contents.contains("production")
+            assert file.contents.contains("set a real DATABASE_URL")
+        }
+        if file.path == "config.blood" {
+            seen_config = true
+            assert file.contents.contains("database_url: \"\"")
+            assert file.contents.contains("sqlite")
+            assert file.contents.contains("deliberate")
+        }
+        if file.path == "README.md" {
+            seen_readme = true
+            assert file.contents.contains("sqlite")
+            assert file.contents.contains("production")
+            assert file.contents.contains("DATABASE_URL")
+        }
+    }
+    assert seen_example && seen_config && seen_readme
+}
+
+test "r3 rollback on the real filesystem removes created target only" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-r3-rollback", { base =>
+        let files: Vec<PlannedFile> = [
+            PlannedFile {
+                path: ".env",
+                contents: "SESSION_SECRET=fake-fragment-not-a-real-secret\n",
+            },
+            PlannedFile { path: "public/style.css", contents: "x\n" },
+            PlannedFile { path: "blocker", contents: "x\n" },
+            PlannedFile { path: "blocker/child.txt", contents: "y\n" },
+        ]
+        assert write_plan_fails("${base}/app1", files)
+        assert !std.sys.Fs.exists("${base}/app1")?
+        let entries = std.sys.Fs.list(base)?
+        assert entries.is_empty()
+        })?
+    }
+}
+
+test "r4 symlinked ancestor in parent chain is refused, outside untouched" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.symlink("outside", "linkdir")?
+        // The parent itself is a symlink.
+        assert generate(opts("app1", .Minimal, "linkdir", false)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "linkdir", true)) is .Err(_)
+        // A mid-chain ancestor is a symlink, deeper components
+        // do not exist yet and must not be created through it.
+        std.sys.Fs.make_dir_all("real")?
+        std.sys.Fs.symlink("outside", "real/mid")?
+        assert generate(opts("app2", .Minimal, "real/mid/deep/deeper", false)) is .Err(_)
+        // A symlink before a ".." segment: the kernel resolves
+        // this physically, so it must not land beside the link.
+        std.sys.Fs.make_dir_all("a")?
+        std.sys.Fs.symlink("outside", "a/link")?
+        assert generate(opts("app3", .Minimal, "a/link/../via", false)) is .Err(_)
+        let entries = std.sys.Fs.list("outside")?
+        assert entries.is_empty()
+        assert !std.sys.Fs.exists("via")?
+        assert !std.sys.Fs.exists("linkdir/app1")?
+    }
+}
+
+test "r4 parent chain creation rolls back on failure, deep chain succeeds" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Chain creation that fails partway (a file mid-chain)
+        // removes the components it created before the failure.
+        std.sys.Fs.make_dir_all("keep")?
+        std.sys.write_text("keep/file", "x")?
+        let created: Vec<Created> = []
+        let made = try {
+            ensure_parent_chain("newchain/sub", mut created)?
+            true
+        } catch {
+            _ => false
+        }
+        assert made
+        assert created.len() == 2
+        rollback([], created)
+        assert !std.sys.Fs.exists("newchain")?
+        assert generate(opts("app1", .Minimal, "keep/file/sub", false)) is .Err(_)
+        assert std.sys.Fs.read_text("keep/file")? == "x"
+        // A deep nonexistent chain is created and the app lands
+        // in it, with no staging directory left behind.
+        assert generate(opts("app2", .Full, "deep1/deep2/deep3", false)) is .Ok(_)
+        assert std.sys.Fs.exists("deep1/deep2/deep3/app2/.env")?
+        assert !std.sys.Fs.exists("deep1/deep2/deep3/.app2.create-bloodstack-staging")?
+    }
+}
+
+test "r4 killed run staging leftover is stepped around, never reused or deleted" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Simulate a kill after the .env write: a staging
+        // directory holding a partial skeleton and a secret.
+        std.sys.Fs.make_dir_all(".app1.create-bloodstack-staging")?
+        std.sys.write_text(
+            ".app1.create-bloodstack-staging/.env",
+            "SESSION_SECRET=fake-fragment-not-a-real-secret\n",
+        )?
+        std.sys.Fs.make_dir_all(".app1.create-bloodstack-staging-1")?
+        let report = match generate(opts("app1", .Full, ".", false)) {
+            .Ok(v) => v,
+            .Err(m) => Report { target: m, template: .Minimal, dry_run: true, files: [] },
+        }
+        assert !report.dry_run
+        assert report.files.len() == 15
+        assert std.sys.Fs.exists("app1/.env")?
+        // Leftovers are untouched for the operator to inspect.
+        assert std.sys.Fs.exists(".app1.create-bloodstack-staging/.env")?
+        assert std.sys.Fs.exists(".app1.create-bloodstack-staging-1")?
+        // The staging directory this run used is gone (renamed).
+        assert !std.sys.Fs.exists(".app1.create-bloodstack-staging-2")?
+    }
+}
+
+test "r4 write failure leaves no staging and no target" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let files: Vec<PlannedFile> = [
+            PlannedFile {
+                path: ".env",
+                contents: "SESSION_SECRET=fake-fragment-not-a-real-secret\n",
+            },
+            PlannedFile { path: "blocker", contents: "x\n" },
+            PlannedFile { path: "blocker/child.txt", contents: "y\n" },
+        ]
+        assert write_plan_fails("app1", files)
+        assert !std.sys.Fs.exists("app1")?
+        assert !std.sys.Fs.exists(".app1.create-bloodstack-staging")?
+        let entries = std.sys.Fs.list(".")?
+        assert entries.is_empty()
+    }
+}
+
+test "r4 writer refuses unsafe planned paths and symlinked ancestors" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        for bad_path in ["../outside.txt", "/abs.txt", "a/../../outside.txt",
+            "a//b.txt", "./x.txt"] {
+            let files: Vec<PlannedFile> = [
+                PlannedFile { path: bad_path.clone(), contents: "x\n" },
+            ]
+            assert write_plan_fails("app1", files)
+        }
+        assert !std.sys.Fs.exists("outside.txt")?
+        assert !std.sys.Fs.exists("app1")?
+        // Direct writer call under a symlinked ancestor.
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.symlink("outside", "linkdir")?
+        let files2: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        assert write_plan_fails("linkdir/app2", files2)
+        let entries = std.sys.Fs.list("outside")?
+        assert entries.is_empty()
+        // Deep nested planned paths create their chain inside
+        // the staging directory and land whole.
+        let files3: Vec<PlannedFile> = [
+            PlannedFile { path: "a/b/c.txt", contents: "deep\n" },
+            PlannedFile { path: "a/d.txt", contents: "x\n" },
+        ]
+        let ok = try {
+            write_plan("app3", files3)?
+            true
+        } catch {
+            _ => false
+        }
+        assert ok
+        assert std.sys.Fs.read_text("app3/a/b/c.txt")? == "deep\n"
+        assert !std.sys.Fs.exists(".app3.create-bloodstack-staging")?
+    }
+}
+
+test "r4 literal tilde parent and root target are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert generate(opts("app1", .Minimal, "~", false)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "~/apps", true)) is .Err(_)
+        assert !std.sys.Fs.exists("~")?
+        let files: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        assert write_plan_fails("/", files)
+        assert write_plan_fails("", files)
+        assert write_plan_fails(".", files)
+    }
+}
+
+test "r4 full template config fails closed on spelling variants" {
+    let files = match plan("app1", .Full) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let seen_config = false
+    let seen_tests = false
+    for file in files {
+        if file.path == "config.blood" {
+            seen_config = true
+            assert file.contents.contains("lower_ascii")
+            assert file.contents.contains("env == \"prod\"")
+            assert file.contents.contains("distinct < 10")
+            assert file.contents.contains("byte-order mark")
+        }
+        if file.path == "tests.blood" {
+            seen_tests = true
+            assert file.contents.contains("Production")
+            assert file.contents.contains("CHANGE-ME-IN-PRODUCTION")
+        }
+    }
+    assert seen_config && seen_tests
+}
+
+test "audit reflected xss and root guard spellings" {
+    // Every generated template escapes the reflected 404 path,
+    // and the full template escapes the layout <title> too.
+    for template in [Template.Minimal, Template.Api, Template.Full] {
+        let files = match plan("app1", template) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        let seen_pages = false
+        for file in files {
+            if file.path == "pages.blood" {
+                seen_pages = true
+                assert file.contents.contains("html_escape(path)")
+                assert !file.contents.contains(r#"${path}"#)
+                assert !file.contents.contains(r#"${title}"#)
+            }
+        }
+        assert seen_pages
+    }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let files: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        for root in ["//", "///", "/.", "/tmp/..", "/a/b/../.."] {
+            assert write_plan_fails(root, files)
+            assert generate(opts("app1", .Minimal, root, true)) is .Err(_)
+        }
     }
 }
