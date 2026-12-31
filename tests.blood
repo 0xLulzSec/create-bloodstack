@@ -935,3 +935,578 @@ test "audit reflected xss and root guard spellings" {
         }
     }
 }
+
+test "r5 writer refuses root-level absolute targets in every spelling" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let files: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        std.sys.Fs.make_dir_all("/tmp")?
+        for root_level in ["/app1", "//app2", "/./app3", "/tmp/../app4"] {
+            assert write_plan_fails(root_level, files)
+        }
+        assert !std.sys.Fs.exists("/app1")?
+        assert !std.sys.Fs.exists("/app2")?
+        assert !std.sys.Fs.exists("/app3")?
+        assert !std.sys.Fs.exists("/app4")?
+        // No staging directory was claimed in the cwd or the root.
+        assert !std.sys.Fs.exists(".app1.create-bloodstack-staging")?
+        assert !std.sys.Fs.exists("/.app4.create-bloodstack-staging")?
+        // Depth two is the normal landing spot and still works.
+        let ok = try {
+            write_plan("/tmp/app-ok", files)?
+            true
+        } catch {
+            _ => false
+        }
+        assert ok
+        assert std.sys.Fs.read_text("/tmp/app-ok/x.txt")? == "x\n"
+    }
+}
+
+test "r5 dry run refuses symlink occupied and file targets" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.make_dir_all("parent")?
+        std.sys.Fs.symlink("outside", "parent/link-app")?
+        std.sys.Fs.make_dir_all("parent/occ-app")?
+        std.sys.write_text("parent/occ-app/keep.txt", "keep")?
+        std.sys.write_text("parent/file-app", "x")?
+        assert generate(opts("link-app", .Minimal, "parent", true)) is .Err(_)
+        assert generate(opts("occ-app", .Minimal, "parent", true)) is .Err(_)
+        assert generate(opts("file-app", .Minimal, "parent", true)) is .Err(_)
+        let entries = std.sys.Fs.list("outside")?
+        assert entries.is_empty()
+        assert std.sys.Fs.read_text("parent/occ-app/keep.txt")? == "keep"
+        // Absent, empty, and not-yet-created-parent targets are
+        // still fine to preview.
+        assert generate(opts("new-app", .Minimal, "parent", true)) is .Ok(_)
+        std.sys.Fs.make_dir_all("parent/empty-app")?
+        assert generate(opts("empty-app", .Minimal, "parent", true)) is .Ok(_)
+        assert generate(opts("deep-app", .Minimal, "no/such/parent", true)) is .Ok(_)
+        assert !std.sys.Fs.exists("no")?
+    }
+}
+
+test "r5 overlong dir target and planned segment are refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let long_dir = ""
+        while long_dir.len() <= 4096 {
+            long_dir.push("a/")
+        }
+        assert generate(opts("app1", .Minimal, long_dir, true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, long_dir, false)) is .Err(_)
+        let files: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        assert write_plan_fails("/tmp/${long_dir}app1", files)
+        let long_segment = ""
+        while long_segment.len() <= 255 {
+            long_segment.push("a")
+        }
+        assert !is_safe_rel_path("${long_segment}.txt")
+        let files2: Vec<PlannedFile> = [
+            PlannedFile { path: "${long_segment}.txt", contents: "x\n" },
+        ]
+        assert write_plan_fails("app2", files2)
+        assert !std.sys.Fs.exists("app2")?
+        let entries = std.sys.Fs.list(".")?
+        assert entries.is_empty()
+    }
+}
+
+test "r5 rollback keeps a file edited after creation at the same length" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-r5-mtime", { base =>
+        std.sys.write_text("${base}/ours.txt", "aaaa")?
+        std.sys.write_text("${base}/edited.txt", "aaaa")?
+        let ours = created_of("${base}/ours.txt", false)
+        let edited = created_of("${base}/edited.txt", false)
+        // Same length, different contents: only the mtime moved.
+        // Sleep past the filesystem's timestamp granularity first,
+        // or both writes can land on the same coarse tick.
+        std.sys.Clock.sleep(std.time.millis(10))
+        std.sys.write_text("${base}/edited.txt", "bbbb")?
+        let after = std.sys.Fs.stat("${base}/edited.txt")?
+        assert after.len == edited.len
+        assert after.modified.ns != edited.modified_ns
+        rollback([ours, edited], [])
+        assert !std.sys.Fs.exists("${base}/ours.txt")?
+        assert std.sys.Fs.read_text("${base}/edited.txt")? == "bbbb"
+        })?
+    }
+}
+
+test "r5 staging and ancestor identity mismatch refuses before writing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("staging")?
+        std.sys.Fs.make_dir_all("ancestor")?
+        // A recorded identity that does not match the directory
+        // now standing there (a swapped-in replacement) refuses.
+        let wrong = Created {
+            path: "ancestor",
+            dev: 424242,
+            inode: 424242,
+            inode_hi: 0,
+            len: 0,
+            modified_ns: 0,
+            changed_ns: 0,
+            mode: 0,
+            is_dir: true,
+        }
+        let chain_ok = try {
+            check_dir_identities([wrong])?
+            true
+        } catch {
+            _ => false
+        }
+        assert !chain_ok
+        let files: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        let created_files: Vec<Created> = []
+        let created_dirs: Vec<Created> = []
+        let wrong_staging = Created {
+            path: "staging",
+            dev: 424242,
+            inode: 424242,
+            inode_hi: 0,
+            len: 0,
+            modified_ns: 0,
+            changed_ns: 0,
+            mode: 0,
+            is_dir: true,
+        }
+        let inner_ok = try {
+            write_plan_inner(
+                "staging", wrong_staging, files,
+                mut created_files, mut created_dirs,
+            )?
+            true
+        } catch {
+            _ => false
+        }
+        assert !inner_ok
+        assert !std.sys.Fs.exists("staging/x.txt")?
+        // The matching identity still writes.
+        let files2: Vec<PlannedFile> = [
+            PlannedFile { path: "x.txt", contents: "x\n" },
+        ]
+        let created_files2: Vec<Created> = []
+        let created_dirs2: Vec<Created> = []
+        write_plan_inner(
+            "staging", created_of("staging", true), files2,
+            mut created_files2, mut created_dirs2,
+        )?
+        assert std.sys.Fs.read_text("staging/x.txt")? == "x\n"
+    }
+}
+
+test "r6 staging mode caps and inherits stricter target mode" {
+    // Raw st_mode values (type bits included): 16832 = 040700,
+    // 16895 = 040777, 16877 = 040755, 16841 = 040711,
+    // 16749 = 040555. The cap is 0755 = 493, owner rwx = 448.
+    assert staging_mode(false, 0) == 493u32
+    assert staging_mode(true, 0) == 493u32
+    assert staging_mode(true, 16832) == 448u32
+    assert staging_mode(true, 16895) == 493u32
+    assert staging_mode(true, 16877) == 493u32
+    assert staging_mode(true, 16841) == 457u32
+    assert staging_mode(true, 16749) == 493u32
+    // World-writable without sticky is unsafe; sticky, group
+    // write, and virtual mode 0 are not judged unsafe here.
+    assert unsafe_dir_mode(16895)
+    assert !unsafe_dir_mode(17407)
+    assert !unsafe_dir_mode(16877)
+    assert !unsafe_dir_mode(16888)
+    assert !unsafe_dir_mode(0)
+}
+
+test "r6 root guard folds relative parents through the cwd" {
+    assert folded_depth(1, "..") == 0
+    assert folded_depth(1, ".") == 1
+    assert folded_depth(1, "../tmp") == 1
+    assert folded_depth(2, "a/../..") == 1
+    assert folded_depth(2, "../..") == 0
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        assert parent_is_root("/")
+        assert parent_is_root("/tmp/..")
+        assert !parent_is_root("/tmp")
+        assert target_at_root("/app1")
+        assert target_at_root("/tmp/../app1")
+        assert !target_at_root("/tmp/app1")
+    }
+    provide { std.sys.Host } {
+        // Enough ".." segments climb to the root from any
+        // realistic working directory: a relative parent or
+        // target landing there is refused like a root spelling.
+        let climb = ""
+        let i: u64 = 0
+        while i < 32 {
+            climb.push("../")
+            i = i + 1
+        }
+        assert parent_is_root(climb)
+        assert target_at_root("${climb}app1")
+        assert !parent_is_root(".")
+        assert !target_at_root("app1")
+    }
+}
+
+test "r6 host scaffold modes stay capped and private target stays private" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-r6-modes", { base =>
+        // A pre-existing empty target created mode 0700 keeps
+        // no group/other bits after the staging rename, and
+        // the app directories carry no group/other write.
+        std.sys.Fs.create_dir_mode("${base}/private-app", 448u32)?
+        assert generate(opts("private-app", .Full, base, false)) is .Ok(_)
+        let target_mode = std.sys.Fs.stat("${base}/private-app")?.mode.to_u64()
+        assert (target_mode & 63) == 0
+        assert (target_mode & 448) == 448
+        let public_mode = std.sys.Fs.stat("${base}/private-app/public")?.mode.to_u64()
+        assert (public_mode & 18) == 0
+        let env_mode = std.sys.Fs.stat("${base}/private-app/.env")?.mode.to_u64()
+        assert (env_mode & 63) == 0
+        // A fresh target and a created parent chain are capped
+        // at 0755 however permissive the process umask is.
+        assert generate(opts("fresh-app", .Full, "${base}/newchain/sub", false)) is .Ok(_)
+        for path in ["${base}/newchain", "${base}/newchain/sub",
+            "${base}/newchain/sub/fresh-app",
+            "${base}/newchain/sub/fresh-app/public"] {
+            let mode = std.sys.Fs.stat(path)?.mode.to_u64()
+            assert (mode & 18) == 0
+        }
+        })?
+    }
+}
+
+test "r6 rollback keeps a file edited with its mtime restored" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-r6-ctime", { base =>
+        std.sys.write_text("${base}/ours.txt", "aaaa")?
+        std.sys.write_text("${base}/edited.txt", "aaaa")?
+        let ours = created_of("${base}/ours.txt", false)
+        let edited = created_of("${base}/edited.txt", false)
+        std.sys.Clock.sleep(std.time.millis(10))
+        std.sys.write_text("${base}/edited.txt", "bbbb")?
+        // Restore the recorded mtime exactly: length and mtime
+        // now match again, only ctime betrays the edit.
+        std.sys.Fs.set_times(
+            "${base}/edited.txt",
+            std.sys.FileTime.Omit,
+            std.sys.FileTime.At {
+                value: std.time.Timestamp { ns: edited.modified_ns },
+            },
+        )?
+        let after = std.sys.Fs.stat("${base}/edited.txt")?
+        assert after.len == edited.len
+        assert after.modified.ns == edited.modified_ns
+        assert after.changed.ns != edited.changed_ns
+        rollback([ours, edited], [])
+        assert !std.sys.Fs.exists("${base}/ours.txt")?
+        assert std.sys.Fs.read_text("${base}/edited.txt")? == "bbbb"
+        })?
+    }
+}
+
+test "r6 mode change breaks recorded directory identity" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("ancestor")?
+        let recorded = created_of("ancestor", true)
+        let st = std.sys.Fs.stat("ancestor")?
+        assert same_entry(recorded, st)
+        // Same inode, widened mode: not the checked entry.
+        let widened = Created {
+            path: "ancestor",
+            dev: recorded.dev,
+            inode: recorded.inode,
+            inode_hi: recorded.inode_hi,
+            len: 0,
+            modified_ns: 0,
+            changed_ns: 0,
+            mode: 16895,
+            is_dir: true,
+        }
+        let host_stat = std.sys.Stat {
+            kind: .Dir,
+            len: 0,
+            modified: std.time.Timestamp { ns: 0 },
+            inode: recorded.inode,
+            inode_hi: recorded.inode_hi,
+            mode: 16877u16,
+            dev: recorded.dev,
+            changed: std.time.Timestamp { ns: 0 },
+            nlink: 0,
+        }
+        assert !same_entry(widened, host_stat)
+    }
+}
+
+test "r7 dry run refuses symlink and file landed on through missing dotdot" {
+    // Folding is what makes the landing spot visible before
+    // the missing component exists.
+    assert fold_path("missing/../link") == "link"
+    assert fold_path("a/b/../../c") == "c"
+    assert fold_path("../link") == "../link"
+    assert fold_path("/tmp/missing/../link") == "/tmp/link"
+    assert fold_path("no/such/parent") == "no/such/parent"
+    assert fold_path("missing/..") == "."
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("real")?
+        std.sys.Fs.symlink("real", "link")?
+        std.sys.write_text("afile", "x")?
+        // A real run creates "missing" first and then refuses
+        // the symlink (or file) the chain lands on; the dry
+        // run must refuse the same spellings, not preview
+        // success, and must still create nothing.
+        assert generate(opts("app1", .Minimal, "missing/../link", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "missing/../afile", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "link/../real", true)) is .Err(_)
+        assert !std.sys.Fs.exists("missing")?
+        assert std.sys.Fs.list("real")?.is_empty()
+        // Landing back on a real directory, or on a parent
+        // that does not exist yet, still previews fine.
+        assert generate(opts("app1", .Minimal, "missing/../real", true)) is .Ok(_)
+        assert generate(opts("app1", .Minimal, "missing/../newparent", true)) is .Ok(_)
+        assert !std.sys.Fs.exists("missing")?
+        assert !std.sys.Fs.exists("newparent")?
+    }
+}
+
+test "r7 dry run refuses when every staging candidate is taken" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("parent")?
+        let attempt: u64 = 0
+        while attempt < 100 {
+            let leaf = if attempt == 0 {
+                ".app1.create-bloodstack-staging"
+            } else {
+                ".app1.create-bloodstack-staging-${attempt}"
+            }
+            std.sys.Fs.make_dir_all("parent/${leaf}")?
+            attempt = attempt + 1
+        }
+        // The real run fails closed here; the dry run refuses
+        // instead of previewing a success that cannot happen.
+        assert generate(opts("app1", .Minimal, "parent", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "parent", false)) is .Err(_)
+        assert !std.sys.Fs.exists("parent/app1")?
+        // One free candidate is enough for both.
+        assert generate(opts("app2", .Minimal, "parent", true)) is .Ok(_)
+    }
+}
+
+test "r7 dir with bidi or c1 formatting controls is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // The dir is echoed raw in reports and errors: a
+        // right-to-left override, an isolate, a C1 control, or
+        // a byte-order mark would spoof that output.
+        for bad in ["p\u{202e}gnp", "p\u{2066}x", "p\u{85}x",
+            "p\u{feff}x", "p\u{61c}x", "p\u{200e}x"] {
+            assert generate(opts("app1", .Minimal, bad, true)) is .Err(_)
+            assert generate(opts("app1", .Minimal, bad, false)) is .Err(_)
+        }
+        // Ordinary non-ASCII directory names stay allowed.
+        assert generate(opts("app1", .Minimal, "café-parent", true)) is .Ok(_)
+    }
+}
+
+test "r8 dry run refuses target landed on through missing dotdot" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // The parent chain folds (r7); the target must too.
+        // Through "missing/.." the spelled target cannot be
+        // resolved yet and reads absent, but it lands on the
+        // occupied directory / symlink in the working
+        // directory, which a real run refuses.
+        std.sys.Fs.make_dir_all("app1")?
+        std.sys.write_text("app1/keep.txt", "keep\n")?
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.symlink("outside", "app2")?
+        assert generate(opts("app1", .Minimal, "missing/..", true)) is .Err(_)
+        assert generate(opts("app2", .Minimal, "missing/..", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "missing/sub/../..", true)) is .Err(_)
+        assert !std.sys.Fs.exists("missing")?
+        assert std.sys.Fs.read_text("app1/keep.txt")? == "keep\n"
+        assert std.sys.Fs.list("outside")?.is_empty()
+        // Landing on an absent or empty target still previews.
+        assert generate(opts("app3", .Minimal, "missing/..", true)) is .Ok(_)
+        std.sys.Fs.make_dir_all("app4")?
+        assert generate(opts("app4", .Minimal, "missing/..", true)) is .Ok(_)
+        assert !std.sys.Fs.exists("missing")?
+    }
+}
+
+test "r8 dry run refuses staging exhausted through missing dotdot" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Every staging candidate taken at the folded landing
+        // spot exhausts a real run; the preview refuses too
+        // instead of reading them absent through "missing".
+        let attempt: u64 = 0
+        while attempt < 100 {
+            let leaf = if attempt == 0 {
+                ".app1.create-bloodstack-staging"
+            } else {
+                ".app1.create-bloodstack-staging-${attempt}"
+            }
+            std.sys.Fs.make_dir_all(leaf)?
+            attempt = attempt + 1
+        }
+        assert generate(opts("app1", .Minimal, "missing/..", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "missing/..", false)) is .Err(_)
+        assert !std.sys.Fs.exists("missing")?
+        assert !std.sys.Fs.exists("app1")?
+        // A different name still has free candidates.
+        assert generate(opts("app2", .Minimal, "missing/..", true)) is .Ok(_)
+    }
+}
+
+test "r8 overlong dir segment and too-deep parent are refused in both modes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // A component past NAME_MAX hidden behind a missing
+        // prefix previewed success and failed the real run.
+        let segment = ""
+        while segment.len() <= 255 {
+            segment.push("b")
+        }
+        let long_segment_dir = "missing/${segment}"
+        assert generate(opts("app1", .Minimal, long_segment_dir, true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, long_segment_dir, false)) is .Err(_)
+        assert !std.sys.Fs.exists("missing")?
+        // A parent near the 4096 cap leaves no room for the
+        // staging sibling plus the longest planned file
+        // (PATH_MAX): preview and real run refuse alike, and
+        // nothing is created.
+        let deep = ""
+        while deep.len() < 4050 {
+            let part = ""
+            while part.len() < 200 {
+                part.push("a")
+            }
+            if !deep.is_empty() {
+                deep.push("/")
+            }
+            deep.push(part)
+        }
+        assert generate(opts("app1", .Minimal, deep, true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, deep, false)) is .Err(_)
+        assert std.sys.Fs.list(".")?.is_empty()
+    }
+}
+
+test "r8 dir with invisible format or line separator controls is refused" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // Beyond the r7 bidi/C1 list: zero-width space, word
+        // joiner, soft hyphen, line/paragraph separators (log
+        // injection), deprecated format controls, interlinear
+        // annotation, tag characters (invisible ASCII), and
+        // the other Unicode format marks spoof the raw echo
+        // of --dir the same way.
+        for bad in ["p\u{200b}x", "p\u{2060}x", "p\u{ad}x",
+            "p\u{2028}x", "p\u{2029}x", "p\u{206a}x",
+            "p\u{fff9}x", "p\u{e0041}x", "p\u{e0001}x",
+            "p\u{180e}x", "p\u{34f}x", "p\u{600}x",
+            "p\u{6dd}x", "p\u{70f}x", "p\u{890}x",
+            "p\u{8e2}x", "p\u{110bd}x", "p\u{110cd}x",
+            "p\u{13430}x", "p\u{1bca0}x", "p\u{1d173}x"] {
+            assert generate(opts("app1", .Minimal, bad, true)) is .Err(_)
+            assert generate(opts("app1", .Minimal, bad, false)) is .Err(_)
+        }
+        // Joiners and variation selectors carry real shaping
+        // and stay allowed, like ordinary non-ASCII names.
+        assert generate(opts("app1", .Minimal, "a\u{200d}b", true)) is .Ok(_)
+        assert generate(opts("app1", .Minimal, "a\u{fe0f}b", true)) is .Ok(_)
+        assert generate(opts("app1", .Minimal, "café-parent", true)) is .Ok(_)
+    }
+}
+
+test "r9 read-only creation parent is refused in both modes" {
+    // Raw st_mode values: 16749 = 040555 and 16457 = 040111
+    // carry no write bit for anyone; 16877 = 040755 and
+    // 16893 = 040775 do; virtual mode 0 is not judged.
+    assert unwritable_dir_mode(16749)
+    assert unwritable_dir_mode(16457)
+    assert !unwritable_dir_mode(16877)
+    assert !unwritable_dir_mode(16893)
+    assert !unwritable_dir_mode(0)
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-r9-readonly", { base =>
+        // A parent with no write bit for anyone (0555, like
+        // /proc and /sys) cannot hold the staging sibling:
+        // the dry run once previewed success there and the
+        // real run failed partway. Both refuse now, before
+        // anything is created, whoever the caller is.
+        std.sys.Fs.create_dir_mode("${base}/ro", 365u32)?
+        assert generate(opts("app1", .Minimal, "${base}/ro", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/ro", false)) is .Err(_)
+        assert std.sys.Fs.list("${base}/ro")?.is_empty()
+        // A missing chain under the read-only parent, and
+        // the same landing folded through a missing
+        // component plus "..", refuse alike and create
+        // neither the chain nor the missing component.
+        assert generate(opts("app1", .Minimal, "${base}/ro/sub/deep", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/ro/sub/deep", false)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/missing/../ro", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/missing/../ro", false)) is .Err(_)
+        assert !std.sys.Fs.exists("${base}/ro/sub")?
+        assert !std.sys.Fs.exists("${base}/missing")?
+        // Execute-only (0111) is read-only for creation too.
+        std.sys.Fs.create_dir_mode("${base}/xonly", 73u32)?
+        assert generate(opts("app1", .Minimal, "${base}/xonly", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/xonly", false)) is .Err(_)
+        // A writable parent still previews and scaffolds.
+        assert generate(opts("app1", .Minimal, base, true)) is .Ok(_)
+        assert generate(opts("app1", .Minimal, base, false)) is .Ok(_)
+        })?
+    }
+}
+
+test "r10 disjoint write execute creation parent is refused in both modes" {
+    // Raw st_mode values where write and execute never share a
+    // permission class: 16464 = 040120 (owner execute, group
+    // write), 16512 = 040200, 16520 = 040210, 16720 = 040520,
+    // 16962 = 041102 (sticky, owner execute, other write).
+    // Creating an entry needs write and execute in the
+    // caller's own class, so none of these can hold the
+    // staging sibling for anyone, yet the old write-bit check
+    // let them through: a caller whose class holds execute
+    // inspected the target fine and the dry run previewed
+    // success the real run could not deliver.
+    assert unwritable_dir_mode(16464)
+    assert unwritable_dir_mode(16512)
+    assert unwritable_dir_mode(16520)
+    assert unwritable_dir_mode(16720)
+    assert unwritable_dir_mode(16962)
+    // One class carrying both stays allowed, whichever class
+    // it is: 16576 = 040300, 16408 = 040030, 16899 = 041003,
+    // 16877 = 040755; virtual mode 0 is not judged.
+    assert !unwritable_dir_mode(16576)
+    assert !unwritable_dir_mode(16408)
+    assert !unwritable_dir_mode(16899)
+    assert !unwritable_dir_mode(16877)
+    assert !unwritable_dir_mode(0)
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-r10-disjoint", { base =>
+        // Owner write, group execute (0210): no class can
+        // create inside. Both modes refuse before anything is
+        // created, whoever the caller is; the missing-chain
+        // and folded spellings refuse alike and create neither
+        // the chain nor the missing component.
+        std.sys.Fs.create_dir_mode("${base}/disjoint", 136u32)?
+        assert generate(opts("app1", .Minimal, "${base}/disjoint", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/disjoint", false)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/disjoint/sub/deep", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/disjoint/sub/deep", false)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/missing/../disjoint", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/missing/../disjoint", false)) is .Err(_)
+        assert !std.sys.Fs.exists("${base}/missing")?
+        // Write-only (0200) is uncreatable too.
+        std.sys.Fs.create_dir_mode("${base}/wonly", 128u32)?
+        assert generate(opts("app1", .Minimal, "${base}/wonly", true)) is .Err(_)
+        assert generate(opts("app1", .Minimal, "${base}/wonly", false)) is .Err(_)
+        // A writable parent still previews and scaffolds.
+        assert generate(opts("app1", .Minimal, base, true)) is .Ok(_)
+        assert generate(opts("app1", .Minimal, base, false)) is .Ok(_)
+        })?
+    }
+}

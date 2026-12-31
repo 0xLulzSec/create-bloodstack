@@ -54,7 +54,27 @@ namespace create_bloodstack
 //     stranding a secret in a partial directory.
 //   * User input echoed in error messages is sanitized first, so a
 //     name or option carrying terminal escape sequences cannot
-//     inject them into the caller's terminal or logs.
+//     inject them into the caller's terminal or logs. Parent and
+//     target paths are length-capped, so a huge --dir cannot flood
+//     the terminal through the plan or an error message either.
+//   * Rollback identity for a file includes its modification and
+//     status-change times: a file edited after this run created
+//     it (even at the same length, with its mtime restored --
+//     ctime cannot be restored) is left in place.
+//   * Directory modes never widen past 0755 however permissive
+//     the umask: created parent components, staging, and planned
+//     subdirectories are capped, so a umask of 0 cannot leave a
+//     world-writable app directory around the mode-0600 .env.
+//     Staging inherits a pre-existing empty target's mode with
+//     group/other write and special bits stripped and owner
+//     rwx guaranteed, so a private 0700 target stays 0700. An
+//     ancestor that is world-writable without the sticky bit is
+//     refused (anyone could swap staging or target entries in
+//     it); a sticky world-writable ancestor such as /tmp is fine.
+//   * The root guard is physical, not just lexical: a relative
+//     parent that lands on the filesystem root through the
+//     working directory ("." in "/", ".." in "/tmp") is refused
+//     exactly like an absolute root spelling.
 
 @derive(Copy, Eq)
 pub enum Template {
@@ -228,8 +248,8 @@ pub fn validate_name(name: str) -> Result<str, str> {
 // and every segment is a plain name (dotfiles such as .env.example are
 // fine; "." and ".." segments are not).
 pub fn is_safe_rel_path(path: str) -> bool {
-    if path.is_empty() || path.starts_with("/") || path.contains("\\")
-        || path.contains(":") {
+    if path.is_empty() || path.len() > 4096 || path.starts_with("/")
+        || path.contains("\\") || path.contains(":") {
         return false
     }
     let i: u64 = 0
@@ -240,7 +260,8 @@ pub fn is_safe_rel_path(path: str) -> bool {
         i = i + 1
     }
     for segment in path.split("/") {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty() || segment.len() > 255
+            || segment == "." || segment == ".." {
             return false
         }
     }
@@ -267,14 +288,13 @@ pub fn target_dir(dir: str, name: str) -> str {
     }
 }
 
-// True when an absolute parent path resolves lexically to the
-// filesystem root, however it is spelled: "/", "//", "/.", and
-// "/tmp/.." all land the app at the root. Relative parents ("..",
-// "apps/..") are the caller's explicit choice and stay allowed.
-fn is_filesystem_root(dir: str) -> bool {
-    if !dir.starts_with("/") {
-        return false
-    }
+// Lexical depth of an absolute path below the filesystem root,
+// however it is spelled: "/", "//", "/.", and "/tmp/.." are all
+// depth 0, and "/app", "//app", "/./app", and "/tmp/../app" are
+// all depth 1 (the app would sit directly in the root). Relative
+// parents ("..", "apps/..") are the caller's explicit choice and
+// stay allowed, so callers only apply this to absolute paths.
+fn absolute_depth(dir: str) -> u64 {
     let depth: u64 = 0
     for segment in dir.split("/") {
         if segment.is_empty() || segment == "." {
@@ -287,18 +307,247 @@ fn is_filesystem_root(dir: str) -> bool {
             depth = depth + 1
         }
     }
-    depth == 0
+    depth
+}
+
+fn is_filesystem_root(dir: str) -> bool {
+    dir.starts_with("/") && absolute_depth(dir) == 0
+}
+
+// Depth of a relative path folded from a known starting depth:
+// normal segments descend, ".." climbs but never above the root,
+// "." and empty segments stay. Sound here because every existing
+// component is separately required to be a real directory (a
+// symlinked ancestor is refused) and missing components are
+// created as real directories, so lexical folding matches the
+// physical walk.
+fn folded_depth(start: u64, path: str) -> u64 {
+    let depth = start
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." {
+            // stays
+        } else if segment == ".." {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        } else {
+            depth = depth + 1
+        }
+    }
+    depth
+}
+
+// Physical depth of the working directory (0 in the root
+// itself), or None when it cannot be established as an absolute
+// host path (a virtual filesystem layer resolves "." to ".";
+// its root is a sandbox, not the host root, so the relative
+// root guard does not apply there).
+fn cwd_depth() -> Option<u64> needs { std.sys.Fs } {
+    let resolved = match try std.sys.Fs.resolve(".") {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !resolved.starts_with("/") {
+        return .None
+    }
+    .Some(absolute_depth(resolved))
+}
+
+// Whether a parent directory lands on the filesystem root,
+// however spelled: absolute root spellings, or a relative parent
+// that climbs to the root through the working directory ("." in
+// "/", ".." in "/tmp", "../.." in "/tmp/x").
+fn parent_is_root(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.starts_with("/") {
+        return absolute_depth(dir) == 0
+    }
+    match cwd_depth() {
+        .Some(start) => folded_depth(start, dir) == 0,
+        .None => false,
+    }
+}
+
+// Whether a writer target sits in the filesystem root itself or
+// directly in it, however spelled or reached: "/app" and
+// "/tmp/../app" lexically, "app" from "/" or "../app" from
+// "/tmp" through the working directory.
+fn target_at_root(target: str) -> bool needs { std.sys.Fs } {
+    if target.starts_with("/") {
+        return absolute_depth(target) <= 1
+    }
+    match cwd_depth() {
+        .Some(start) => folded_depth(start, target) <= 1,
+        .None => false,
+    }
+}
+
+// A directory mode anyone can write without the sticky bit
+// (0o002 set, 0o1000 clear): any local user could rename or
+// replace entries directly inside it, staging and target
+// included, between this run's checks. Sticky world-writable
+// directories (/tmp) restrict removal to the entry owner and
+// stay allowed. Mode 0 is a virtual layer that tracks no POSIX
+// bits and is not judged here.
+fn unsafe_dir_mode(mode: u64) -> bool {
+    mode != 0 && (mode & 2) != 0 && (mode & 512) == 0
+}
+
+// A directory mode in which no permission class carries both
+// write and execute (owner 0o300, group 0o030, other 0o003):
+// creating an entry inside needs write and execute in the
+// caller's own class, so nothing can be created there by
+// anyone the mode bits govern. That covers no write bit for
+// anyone (0555, 0111, /proc, /sys) and the disjoint spellings
+// a write-bit check alone missed -- 0120 (owner execute,
+// group write), 0520, sticky 01102, 0200, 0210 -- where a
+// caller whose class holds execute inspects the target fine,
+// so a dry run previewed success, and the real run then
+// failed creating the staging sibling or the next missing
+// component. Refused by policy in dry and real runs alike,
+// even for root, which the kernel lets write into a merely
+// mode-read-only directory, rather than silently overriding
+// a deliberately uncreatable parent. Mode 0 is a virtual
+// layer that tracks no POSIX bits and is not judged here. A
+// parent some class can create in but the caller cannot
+// (another owner's 0755, a group-writable 0030 the caller is
+// not in), a read-only mount or immutable directory still
+// carrying write bits, and an extreme umask cannot be told
+// from mode bits alone; the standard library exposes no
+// access or umask probe within this package's caps, so those
+// stay a documented preview limit, not a promise.
+fn unwritable_dir_mode(mode: u64) -> bool {
+    mode != 0 && (mode & 192) != 192 && (mode & 24) != 24
+        && (mode & 3) != 3
+}
+
+// The mode staging is created with: capped at 0755 (493) so a
+// permissive umask cannot widen it, inheriting a pre-existing
+// empty target's stricter mode with group/other write (0o022)
+// and special bits stripped, owner rwx (448) guaranteed so the
+// skeleton can be written into it. The umask still masks
+// further, so a private umask keeps the app private.
+fn staging_mode(target_preexisted: bool, target_mode: u64) -> u32 {
+    if target_preexisted && target_mode != 0 {
+        ((target_mode & 493) | 448).to_u32()
+    } else {
+        493u32
+    }
 }
 
 fn validate_dir(dir: str) -> Result<str, str> {
     if dir.is_empty() {
         return .Err("--dir needs a parent directory path")
     }
+    if dir.len() > 4096 {
+        // No path this long can be opened (PATH_MAX), and echoing
+        // it through the plan or an error would flood the terminal.
+        return .Err("--dir '${display_safe(dir)}' is too long: keep it to 4096 characters or fewer")
+    }
+    for segment in dir.split("/") {
+        if segment.len() > 255 {
+            // NAME_MAX: no filesystem component can be this long.
+            // Refused here, in both modes, instead of previewing
+            // success in a dry run whose spelled chain the kernel
+            // cannot resolve yet ("missing/<300 chars>": the
+            // missing prefix hides the overlong segment from
+            // exists checks, but a real run fails creating it).
+            return .Err("--dir '${display_safe(dir)}' has a component longer than 255 characters: no directory name can be that long")
+        }
+    }
     let i: u64 = 0
     while i < dir.len() {
         let c = dir.byte(i)
         if c < 32 || c == 127 {
             return .Err("--dir contains control characters")
+        }
+        // The dir is echoed raw in reports and errors, so the
+        // Unicode formatting controls that spoof terminal/log
+        // output are refused too: C1 controls (U+0080-U+009F),
+        // the soft hyphen (U+00AD), combining grapheme joiner
+        // (U+034F), Arabic/Syriac format marks (U+0600-U+0605,
+        // U+061C, U+06DD, U+070F, U+0890-U+0891, U+08E2),
+        // Mongolian vowel separator (U+180E), zero-width space
+        // (U+200B), bidi marks, embeddings, overrides and
+        // isolates (U+200E, U+200F, U+202A-U+202E,
+        // U+2066-U+2069), line/paragraph separators
+        // (U+2028-U+2029, log-line injection), word joiner and
+        // invisible operators (U+2060-U+2064), deprecated format
+        // controls (U+206A-U+206F), the byte-order mark
+        // (U+FEFF), interlinear annotation (U+FFF9-U+FFFB), and
+        // the astral format controls (U+110BD, U+110CD,
+        // U+13430-U+1343F, U+1BCA0-U+1BCA3, U+1D173-U+1D17A,
+        // tag characters U+E0001 and U+E0020-U+E007F, which
+        // smuggle invisible ASCII). The joiners U+200C/U+200D
+        // and variation selectors stay allowed: they carry real
+        // text/emoji shaping. Ordinary non-ASCII names stay
+        // allowed.
+        if c == 194 && i + 1 < dir.len()
+            && ((dir.byte(i + 1) >= 128 && dir.byte(i + 1) <= 159)
+                || dir.byte(i + 1) == 173) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 205 && i + 1 < dir.len() && dir.byte(i + 1) == 143 {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 216 && i + 1 < dir.len()
+            && ((dir.byte(i + 1) >= 128 && dir.byte(i + 1) <= 133)
+                || dir.byte(i + 1) == 156) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 219 && i + 1 < dir.len() && dir.byte(i + 1) == 157 {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 220 && i + 1 < dir.len() && dir.byte(i + 1) == 143 {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 224 && i + 2 < dir.len()
+            && ((dir.byte(i + 1) == 162
+                    && (dir.byte(i + 2) == 144 || dir.byte(i + 2) == 145))
+                || (dir.byte(i + 1) == 163 && dir.byte(i + 2) == 162)) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 225 && i + 2 < dir.len() && dir.byte(i + 1) == 160
+            && dir.byte(i + 2) == 142 {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 226 && i + 2 < dir.len() && dir.byte(i + 1) == 128
+            && (dir.byte(i + 2) == 139
+                || dir.byte(i + 2) == 142 || dir.byte(i + 2) == 143
+                || dir.byte(i + 2) == 168 || dir.byte(i + 2) == 169
+                || (dir.byte(i + 2) >= 170 && dir.byte(i + 2) <= 174)) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 226 && i + 2 < dir.len() && dir.byte(i + 1) == 129
+            && ((dir.byte(i + 2) >= 160 && dir.byte(i + 2) <= 164)
+                || (dir.byte(i + 2) >= 166 && dir.byte(i + 2) <= 175)) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 239 && i + 2 < dir.len()
+            && ((dir.byte(i + 1) == 187 && dir.byte(i + 2) == 191)
+                || (dir.byte(i + 1) == 191
+                    && dir.byte(i + 2) >= 185 && dir.byte(i + 2) <= 187)) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 240 && i + 3 < dir.len()
+            && ((dir.byte(i + 1) == 145 && dir.byte(i + 2) == 130
+                    && dir.byte(i + 3) == 189)
+                || (dir.byte(i + 1) == 145 && dir.byte(i + 2) == 131
+                    && dir.byte(i + 3) == 141)
+                || (dir.byte(i + 1) == 147 && dir.byte(i + 2) == 144
+                    && dir.byte(i + 3) >= 176 && dir.byte(i + 3) <= 191)
+                || (dir.byte(i + 1) == 155 && dir.byte(i + 2) == 178
+                    && dir.byte(i + 3) >= 160 && dir.byte(i + 3) <= 163)
+                || (dir.byte(i + 1) == 157 && dir.byte(i + 2) == 133
+                    && dir.byte(i + 3) >= 179 && dir.byte(i + 3) <= 186)) {
+            return .Err("--dir contains control or bidirectional formatting characters")
+        }
+        if c == 243 && i + 3 < dir.len() && dir.byte(i + 1) == 160
+            && ((dir.byte(i + 2) == 128
+                    && (dir.byte(i + 3) == 129
+                        || dir.byte(i + 3) >= 160))
+                || (dir.byte(i + 2) == 129
+                    && dir.byte(i + 3) >= 128 && dir.byte(i + 3) <= 191)) {
+            return .Err("--dir contains control or bidirectional formatting characters")
         }
         i = i + 1
     }
@@ -340,6 +589,13 @@ fn parent_of(path: str) -> str {
     while i > 0 {
         i = i - 1
         if path.byte(i) == 47 {
+            if i == 0 {
+                // "/app": the parent is the root itself, not the
+                // caller's working directory. Returning "" here
+                // once put the staging directory in the cwd and
+                // renamed it onto a root-level target.
+                return "/"
+            }
             return path[0..i].clone()
         }
     }
@@ -356,6 +612,9 @@ struct Created {
     inode: u64,
     inode_hi: u64,
     len: u64,
+    modified_ns: i64,
+    changed_ns: i64,
+    mode: u64,
     is_dir: bool,
 }
 
@@ -367,6 +626,9 @@ fn created_of(path: str, is_dir: bool) -> Created needs { std.sys.Fs } {
             inode: st.inode,
             inode_hi: st.inode_hi,
             len: st.len,
+            modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            mode: st.mode.to_u64(),
             is_dir,
         },
         .Err(_) => Created {
@@ -375,9 +637,16 @@ fn created_of(path: str, is_dir: bool) -> Created needs { std.sys.Fs } {
             inode: 0,
             inode_hi: 0,
             len: 0,
+            modified_ns: 0,
+            changed_ns: 0,
+            mode: 0,
             is_dir,
         },
     }
+}
+
+fn zero_identity(entry: Created) -> bool {
+    entry.dev == 0 && entry.inode == 0 && entry.inode_hi == 0
 }
 
 fn same_entry(entry: Created, st: std.sys.Stat) -> bool {
@@ -385,9 +654,32 @@ fn same_entry(entry: Created, st: std.sys.Stat) -> bool {
     // exclusive create; the entry was still provably ours at
     // creation, and leaving a partial secret behind is worse than
     // the narrow swap window this cannot distinguish.
-    (entry.dev == 0 && entry.inode == 0 && entry.inode_hi == 0)
+    zero_identity(entry)
         || (st.dev == entry.dev && st.inode == entry.inode
-            && st.inode_hi == entry.inode_hi)
+            && st.inode_hi == entry.inode_hi
+            // Mode is part of identity: an entry chmodded since
+            // it was recorded (staging widened, an ancestor made
+            // world-writable, a pre-existing target loosened) is
+            // not the entry this run checked. Virtual layers
+            // report mode 0 and are not judged on it.
+            && (entry.mode == 0 || st.mode == 0
+                || st.mode.to_u64() == entry.mode))
+}
+
+// File identity is stricter than directory identity: length,
+// modification time, and status-change time must also match, so
+// a file edited after this run created it -- even rewritten at
+// exactly the same length with its mtime restored, which ctime
+// cannot be -- is left in place instead of rolled back. (A
+// directory's times legitimately change as entries come and go,
+// so directories keep the dev/inode/mode check only.)
+fn same_file_entry(entry: Created, st: std.sys.Stat) -> bool {
+    same_entry(entry, st)
+        && (zero_identity(entry)
+            || (st.len == entry.len
+                && st.modified.ns == entry.modified_ns
+                && (entry.changed_ns == 0
+                    || st.changed.ns == entry.changed_ns)))
 }
 
 // Remove, in reverse creation order, only what this run created:
@@ -406,8 +698,7 @@ fn rollback(created_files: Vec<Created>, created_dirs: Vec<Created>)
         let entry = created_files[i].clone()
         match try std.sys.Fs.stat(entry.path) {
             .Ok(st) => {
-                if st.kind == .File && same_entry(entry, st)
-                    && st.len == entry.len {
+                if st.kind == .File && same_file_entry(entry, st) {
                     let _ = try std.sys.Fs.remove(entry.path)
                 }
             }
@@ -436,37 +727,58 @@ fn rollback(created_files: Vec<Created>, created_dirs: Vec<Created>)
 }
 
 // Ensure `path` is a real directory: create it exclusively when it
-// is absent (create_dir fails when anything already stands there, a
-// symlink included), otherwise require the existing entry to be a
-// directory itself -- stat is lstat, so a symlink to a directory
-// answers .Symlink and is refused. Returns whether this call
-// created it, so rollback knows what it may remove.
-fn ensure_real_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+// is absent (create_dir_mode fails when anything already stands
+// there, a symlink included), otherwise require the existing
+// entry to be a directory itself -- stat is lstat, so a symlink
+// to a directory answers .Symlink and is refused. Creation is
+// capped at mode 0755 so a permissive umask cannot leave a
+// world-writable directory behind. An existing directory that
+// is world-writable without the sticky bit is refused: anyone
+// could swap entries inside it between checks. With
+// `strict_shared_write` (directories that become part of the
+// app, around the secret) group write is refused too. Returns
+// whether this call created it, so rollback knows what it may
+// remove.
+fn ensure_real_dir(path: str, strict_shared_write: bool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
     let created = try {
-        std.sys.Fs.create_dir(path)?
+        std.sys.Fs.create_dir_mode(path, 493u32)?
         true
     } catch {
         _ => false
     }
-    if created {
-        return true
-    }
-    if std.sys.Fs.stat(path)?.kind != .Dir {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind != .Dir {
         fail std.sys.IoError { kind: .Invalid, path: path.clone() }
     }
-    false
+    // Mode refusal applies to a pre-existing directory. One this
+    // call just created is capped at creation; if a default ACL
+    // widened it anyway, the caller's later identity/mode
+    // rechecks refuse with the directory tracked for rollback,
+    // instead of stranding it untracked here.
+    if !created && (unsafe_dir_mode(st.mode.to_u64())
+        || (strict_shared_write && st.mode != 0
+            && (st.mode.to_u64() & 18) != 0)) {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    created
 }
 
-// Every prefix of a path, in order: "apps/sub" -> ["apps",
-// "apps/sub"], "/tmp/x" -> ["/tmp", "/tmp/x"], "a/../b" ->
-// ["a", "a/..", "a/../b"]. Empty segments (repeated or trailing
-// slashes) contribute no prefix. Checking each prefix with lstat
-// is what catches a symlinked ancestor anywhere in the chain,
-// including one a ".." segment would otherwise hide: the kernel
-// resolves "a/link/.." physically, not lexically.
+// Every prefix of a path, in order, starting from the implicit
+// ancestor the path is reached through: "apps/sub" -> [".",
+// "apps", "apps/sub"], "/tmp/x" -> ["/", "/tmp", "/tmp/x"],
+// "a/../b" -> [".", "a", "a/..", "a/../b"]. Empty segments
+// (repeated or trailing slashes) contribute no prefix. Checking
+// each prefix with lstat is what catches a symlinked ancestor
+// anywhere in the chain, including one a ".." segment would
+// otherwise hide: the kernel resolves "a/link/.." physically,
+// not lexically. The implicit "." or "/" is checked too, so a
+// world-writable working directory or root is not a blind spot.
 fn chain_prefixes(path: str) -> Vec<str> {
     let out: Vec<str> = []
     let prefix = if path.starts_with("/") { "/" } else { "" }
+    out.push(if path.starts_with("/") { "/" } else { "." })
     for segment in path.split("/") {
         if segment.is_empty() {
             continue
@@ -488,36 +800,169 @@ fn chain_prefixes(path: str) -> Vec<str> {
 
 // Require every component of `path` to already be a real
 // directory (lstat: a symlink to a directory is refused, as is a
-// file or a missing component).
-fn check_existing_chain(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+// file or a missing component), and record each component's
+// identity so a later recheck can tell the same chain from a
+// swapped-in replacement directory.
+fn chain_identities(path: str) -> Vec<Created> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Created> = []
     for prefix in chain_prefixes(path) {
-        if std.sys.Fs.stat(prefix)?.kind != .Dir {
+        let st = std.sys.Fs.stat(prefix)?
+        if st.kind != .Dir || unsafe_dir_mode(st.mode.to_u64()) {
             fail std.sys.IoError { kind: .Invalid, path: prefix.clone() }
+        }
+        out.push(created_of(prefix, true))
+    }
+    move out
+}
+
+// Recheck recorded directory identities: every entry must still
+// be the same real directory, not a symlink, file, or a different
+// directory swapped in since it was recorded.
+fn check_dir_identities(entries: Vec<Created>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in entries {
+        let st = std.sys.Fs.stat(entry.path)?
+        if st.kind != .Dir || !same_entry(entry, st) {
+            fail std.sys.IoError { kind: .Invalid, path: entry.path.clone() }
         }
     }
 }
 
-// Dry-run variant: existing components must be real directories,
-// but the first missing component ends the check (nothing below
-// it can exist yet, and a dry run creates nothing).
+// Directories that become part of the app (staging and planned
+// subdirectories) must carry no group/other write bits, however
+// they got them: creation caps the mode, but a default ACL on
+// the parent can widen a fresh directory past the cap, and a
+// group- or world-writable app directory lets others replace
+// the mode-0600 .env inside it. Virtual layers report mode 0.
+fn check_app_dir_modes(entries: Vec<Created>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for entry in entries {
+        let st = std.sys.Fs.stat(entry.path)?
+        if st.kind != .Dir
+            || (st.mode != 0 && (st.mode.to_u64() & 18) != 0) {
+            fail std.sys.IoError { kind: .Invalid, path: entry.path.clone() }
+        }
+    }
+}
+
+// Lexically fold "." and ".." segments out of a path:
+// "missing/../link" -> "link", "a/b/../../c" -> "c",
+// "../link" stays "../link", "/tmp/missing/../link" ->
+// "/tmp/link". Sound for the dry-run check below because a
+// real run creates every missing component as a real
+// directory (never a symlink), so the folded path is where
+// the chain physically lands; existing components are
+// separately required to be real directories, so no symlink
+// is folded away unchecked.
+fn fold_path(path: str) -> str {
+    let absolute = path.starts_with("/")
+    let stack: Vec<str> = []
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+                let kept: Vec<str> = []
+                let i: u64 = 0
+                while i + 1 < stack.len() {
+                    kept.push(stack[i].clone())
+                    i = i + 1
+                }
+                stack = kept
+            } else if !absolute {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(segment.clone())
+    }
+    let out = if absolute { "/" } else { "" }
+    for segment in stack {
+        out = if out.is_empty() {
+            segment.clone()
+        } else if out == "/" {
+            "/${segment}"
+        } else {
+            "${out}/${segment}"
+        }
+    }
+    if out.is_empty() {
+        return "."
+    }
+    move out
+}
+
+// Dry-run variant: existing components must be real directories.
+// A missing component does not end the check: a later ".." can
+// climb back into existing territory ("missing/../link" lands
+// on the symlink "link" once a real run creates "missing"),
+// and the kernel cannot resolve that spelling while "missing"
+// is absent, so both the chain as spelled and its lexical
+// folding are checked. Nothing is created either way.
 fn check_existing_prefixes(path: str) -> bool needs { std.sys.Fs } {
-    for prefix in chain_prefixes(path) {
-        let exists = match try std.sys.Fs.exists(prefix) {
-            .Ok(v) => v,
-            .Err(_) => return false,
-        }
-        if !exists {
-            return true
-        }
-        let kind = match try std.sys.Fs.stat(prefix) {
-            .Ok(st) => st.kind,
-            .Err(_) => return false,
-        }
-        if kind != .Dir {
-            return false
+    for chain in [path.clone(), fold_path(path)] {
+        for prefix in chain_prefixes(chain) {
+            let exists = match try std.sys.Fs.exists(prefix) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !exists {
+                continue
+            }
+            let st = match try std.sys.Fs.stat(prefix) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if st.kind != .Dir || unsafe_dir_mode(st.mode.to_u64()) {
+                return false
+            }
         }
     }
     true
+}
+
+// Whether creation under `path` would land in a directory
+// no permission class can create in (see unwritable_dir_mode):
+// the deepest existing
+// component of the chain as spelled and as folded. That
+// component is where the next missing component -- or, when
+// the whole chain exists, the staging sibling -- must be
+// created, so it is the one that has to be writable; a
+// read-only ancestor above a writable deepest component
+// creates nothing and stays allowed. Both spellings are
+// judged, like check_existing_prefixes: through
+// "missing/../ro" the spelled chain reads absent past the
+// missing component while the folded chain lands on the
+// read-only directory, and through "ro/missing/../sub" the
+// spelled chain's deepest existing component is the
+// read-only directory the missing component would be
+// created in. A component that is not a directory is left
+// to the kind checks; an inspection error fails closed.
+fn creation_parent_unwritable(path: str) -> bool needs { std.sys.Fs } {
+    for chain in [path.clone(), fold_path(path)] {
+        let deepest = ""
+        for prefix in chain_prefixes(chain) {
+            let exists = match try std.sys.Fs.exists(prefix) {
+                .Ok(v) => v,
+                .Err(_) => return true,
+            }
+            if exists {
+                deepest = prefix.clone()
+            }
+        }
+        if deepest.is_empty() {
+            continue
+        }
+        let st = match try std.sys.Fs.stat(deepest) {
+            .Ok(v) => v,
+            .Err(_) => return true,
+        }
+        if st.kind == .Dir && unwritable_dir_mode(st.mode.to_u64()) {
+            return true
+        }
+    }
+    false
 }
 
 // Create the missing components of a parent chain one by one,
@@ -530,7 +975,7 @@ fn ensure_parent_chain(dir: str, mut created: Vec<Created>)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
     for prefix in chain_prefixes(dir) {
-        if ensure_real_dir(prefix)? {
+        if ensure_real_dir(prefix, false)? {
             created.push(created_of(prefix, true))
         }
     }
@@ -549,7 +994,7 @@ fn ensure_subdir_chain(root: str, rel_parent: str, mut created: Vec<Created>)
             continue
         }
         prefix = "${prefix}/${segment}"
-        if ensure_real_dir(prefix)? {
+        if ensure_real_dir(prefix, true)? {
             created.push(created_of(prefix, true))
         }
         if std.sys.Fs.stat(prefix)?.kind != .Dir {
@@ -604,6 +1049,9 @@ fn write_new_file(full: str, contents: str, private_file: bool) -> Created
             inode: st.inode,
             inode_hi: st.inode_hi,
             len: st.len,
+            modified_ns: st.modified.ns,
+            changed_ns: st.changed.ns,
+            mode: st.mode.to_u64(),
             is_dir: false,
         },
         .Err(_) => Created {
@@ -612,22 +1060,36 @@ fn write_new_file(full: str, contents: str, private_file: bool) -> Created
             inode: 0,
             inode_hi: 0,
             len: 0,
+            modified_ns: 0,
+            changed_ns: 0,
+            mode: 0,
             is_dir: false,
         },
     }
     std.sys.Fs.close_quiet(move fd)
     let verified = written && match try std.sys.Fs.stat(full) {
-        .Ok(st) => st.kind == .File && same_entry(identity, st)
-            && st.len == identity.len,
+        // Mode is verified, not assumed: the private .env must
+        // carry no group/other bits at all (a filesystem that
+        // ignores the creation mode fails closed and the partial
+        // secret is removed below), and no generated file may
+        // be world-writable. Virtual layers report mode 0.
+        .Ok(st) => st.kind == .File && same_file_entry(identity, st)
+            && (st.mode == 0
+                || (if private_file {
+                    (st.mode.to_u64() & 63) == 0
+                } else {
+                    (st.mode.to_u64() & 2) == 0
+                })),
         .Err(_) => false,
     }
     if !verified {
         // Remove only the partial file this call created. If the
-        // path now names a different entry, it is not ours: leave
-        // it alone (our unlinked inode is freed with the fd).
+        // path now names a different entry, or the file was edited
+        // after creation (mtime moved), it is not provably ours:
+        // leave it alone for the caller to inspect.
         match try std.sys.Fs.stat(full) {
             .Ok(st) => {
-                if st.kind == .File && same_entry(identity, st) {
+                if st.kind == .File && same_file_entry(identity, st) {
                     let _ = try std.sys.Fs.remove(full)
                 }
             }
@@ -640,17 +1102,24 @@ fn write_new_file(full: str, contents: str, private_file: bool) -> Created
 
 fn write_plan_inner(
     staging: str,
+    staging_identity: Created,
     files: Vec<PlannedFile>,
     mut created_files: Vec<Created>,
     mut created_dirs: Vec<Created>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     for file in files {
-        // Re-stat before every write: if the staging directory was
-        // swapped for a symlink (or anything else) since it was
-        // created, stop instead of writing through it.
-        if std.sys.Fs.stat(staging)?.kind != .Dir {
+        // Re-stat before every write: if the staging directory (or
+        // a subdirectory this run created) was swapped for a
+        // symlink or a different directory since it was created,
+        // stop instead of writing through it. Identity, not just
+        // kind: a replacement real directory is still a swap.
+        let staging_stat = std.sys.Fs.stat(staging)?
+        if staging_stat.kind != .Dir
+            || !same_entry(staging_identity, staging_stat) {
             fail std.sys.IoError { kind: .Invalid, path: staging.clone() }
         }
+        check_dir_identities(created_dirs)?
+        check_app_dir_modes(created_dirs)?
         let rel_parent = parent_of(file.path)
         if !rel_parent.is_empty() {
             ensure_subdir_chain(staging, rel_parent, mut created_dirs)?
@@ -710,7 +1179,13 @@ fn staging_candidate(target: str, attempt: u64) -> str {
 //     order); pre-existing user entries are never removed.
 fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let target = trim_trailing_slashes(raw_target)
-    if target.is_empty() || target == "." || is_filesystem_root(target) {
+    if target.is_empty() || target == "." || target.len() > 4096
+        || target_at_root(target) {
+        // A target at depth 1 would sit directly in the
+        // filesystem root, the same landing spot the --dir root
+        // guard refuses; the writer refuses it however spelled
+        // ("/app", "//app", "/./app", "/tmp/../app") or reached
+        // ("app" from "/", "../app" from "/tmp").
         fail std.sys.IoError { kind: .Invalid, path: raw_target.clone() }
     }
     // Stable partition: everything else first, .env last. A
@@ -758,16 +1233,48 @@ fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fai
             contents: file.contents.clone(),
         })
     }
+    // The longest path a run must open is a planned file inside
+    // the last staging candidate; past 4095 characters (PATH_MAX
+    // with its terminator) the kernel refuses it partway, so
+    // refuse up front instead of rolling back. The target cap
+    // above alone does not bound this: a 4050-character parent
+    // passes it and still cannot hold the staging sibling.
+    let longest_planned: u64 = 0
+    for file in ordered {
+        if file.path.len() > longest_planned {
+            longest_planned = file.path.len()
+        }
+    }
+    if staging_candidate(target, 99).len() + 1 + longest_planned > 4095 {
+        fail std.sys.IoError { kind: .Invalid, path: raw_target.clone() }
+    }
     // Preflight against what already stands on disk: every
     // ancestor of the target must be a real directory (a
     // symlinked ancestor is refused, not written through), the
     // target itself absent or an empty real directory, and no
     // planned path or parent component already occupied.
     let parent = parent_of(target)
-    if !parent.is_empty() {
-        check_existing_chain(parent)?
+    let parent_chain: Vec<Created> = []
+    // A bare target name is reached through the working
+    // directory; check it as an ancestor too, so a
+    // world-writable cwd is refused like any other ancestor.
+    let chain_root = if parent.is_empty() { "." } else { parent.clone() }
+    for entry in chain_identities(chain_root)? {
+        parent_chain.push(entry.clone())
     }
-    if std.sys.Fs.exists(target)? {
+    // The writer itself refuses a creation parent no
+    // permission class can create in, not only generate(): the
+    // staging sibling cannot be claimed inside such a directory,
+    // and failing here beats failing partway through staging.
+    if unwritable_dir_mode(std.sys.Fs.stat(chain_root)?.mode.to_u64()) {
+        fail std.sys.IoError { kind: .Invalid, path: chain_root.clone() }
+    }
+    // Record whether the target pre-existed as an empty directory
+    // (and its identity), so the rename recheck can distinguish
+    // that directory from one planted or swapped in meanwhile.
+    let target_preexisted = std.sys.Fs.exists(target)?
+    let target_identity = created_of(target, true)
+    if target_preexisted {
         if std.sys.Fs.stat(target)?.kind != .Dir
             || !std.sys.Fs.list(target)?.is_empty() {
             fail std.sys.IoError { kind: .Invalid, path: target.clone() }
@@ -793,16 +1300,22 @@ fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fai
             fail std.sys.IoError { kind: .Invalid, path: full.clone() }
         }
     }
-    // Claim a staging sibling exclusively. An existing candidate
-    // (a killed run's leftover, or a plant) is stepped around,
-    // never removed or written into; exhausting the attempts
-    // fails closed.
+    // Claim a staging sibling exclusively, capped at mode 0755
+    // and inheriting a pre-existing empty target's stricter
+    // mode (see staging_mode), so the rename never widens the
+    // app directory past what was there or past 0755. An
+    // existing candidate (a killed run's leftover, or a plant)
+    // is stepped around, never removed or written into;
+    // exhausting the attempts fails closed.
     let staging = ""
     let attempt: u64 = 0
     while attempt < 100 && staging.is_empty() {
         let candidate = staging_candidate(target, attempt)
         let made = try {
-            std.sys.Fs.create_dir(candidate)?
+            std.sys.Fs.create_dir_mode(
+                candidate,
+                staging_mode(target_preexisted, target_identity.mode),
+            )?
             true
         } catch {
             _ => false
@@ -823,18 +1336,34 @@ fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fai
     let staging_identity = created_dirs[0].clone()
     let done = try {
         write_plan_inner(
-            staging, ordered, mut created_files, mut created_dirs,
+            staging, staging_identity, ordered,
+            mut created_files, mut created_dirs,
         )?
-        // Re-check the landing spot and the staging identity
-        // before the rename: a target planted or swapped in
-        // meanwhile (symlink, file, non-empty directory) refuses,
-        // and rename itself fails onto any of those in the kernel.
-        if !parent.is_empty() {
-            check_existing_chain(parent)?
+        // Make the staging directory entries durable before the
+        // rename, not just the file contents (best effort: some
+        // filesystems cannot sync a directory).
+        for entry in created_dirs {
+            let _ = try std.sys.Fs.sync_dir_os(
+                std.path.OsPath.from_str(entry.path),
+            )
         }
-        if std.sys.Fs.exists(target)?
-            && (std.sys.Fs.stat(target)?.kind != .Dir
-                || !std.sys.Fs.list(target)?.is_empty()) {
+        // Re-check the landing spot and the staging identity
+        // before the rename: an ancestor swapped for another
+        // directory, or a target planted or swapped in meanwhile
+        // (symlink, file, any directory that is not the empty one
+        // recorded at preflight, including a fresh empty one),
+        // refuses instead of being renamed over; rename itself
+        // also fails onto a symlink or non-empty directory in
+        // the kernel.
+        check_dir_identities(parent_chain)?
+        if target_preexisted {
+            let target_stat = std.sys.Fs.stat(target)?
+            if target_stat.kind != .Dir
+                || !same_entry(target_identity, target_stat)
+                || !std.sys.Fs.list(target)?.is_empty() {
+                fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+            }
+        } else if std.sys.Fs.exists(target)? {
             fail std.sys.IoError { kind: .Invalid, path: target.clone() }
         }
         let staging_stat = std.sys.Fs.stat(staging)?
@@ -842,6 +1371,7 @@ fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fai
             || !same_entry(staging_identity, staging_stat) {
             fail std.sys.IoError { kind: .Invalid, path: staging.clone() }
         }
+        check_app_dir_modes(created_dirs)?
         std.sys.Fs.rename(staging, target)?
         true
     } catch {
@@ -856,7 +1386,9 @@ fn write_plan(raw_target: str, files: Vec<PlannedFile>) needs { std.sys.Fs } fai
     // report failure without removing anything (what stands there
     // is no longer provably ours). Best-effort parent sync makes
     // the rename itself durable.
-    if std.sys.Fs.stat(target)?.kind != .Dir {
+    let landed = std.sys.Fs.stat(target)?
+    if landed.kind != .Dir || !same_entry(staging_identity, landed)
+        || (landed.mode != 0 && (landed.mode.to_u64() & 18) != 0) {
         fail std.sys.IoError { kind: .Invalid, path: target.clone() }
     }
     let sync_parent = if parent.is_empty() { "." } else { parent.clone() }
@@ -904,10 +1436,30 @@ fn generated_env_file(name: str) -> Result<PlannedFile, str> needs { std.sys.Ran
     })
 }
 
+fn target_refusal(state: str, target: str) -> str {
+    if state == "symlink" {
+        "target '${target}' is a symlink: refusing to write through it, choose another name or --dir"
+    } else if state == "occupied" {
+        "target '${target}' already exists and is not empty: choose another name or --dir"
+    } else {
+        "target '${target}' exists and is not a readable directory"
+    }
+}
+
 // Generate the skeleton, or only report the plan when dry_run is set.
-// A dry run performs validation and planning (including refusing a
-// symlinked existing parent-chain component) but writes nothing,
-// draws no secret, and does not require the target to be absent.
+// A dry run performs the same validation as a real run -- refusing
+// a symlinked existing parent-chain component (including one a
+// missing component plus ".." would land on), a creation parent
+// no permission class can create in (a read-only parent, /proc,
+// /sys, or a disjoint mode such as 0120: the preview once
+// promised a scaffold the real run could not create there), a
+// target that is
+// a symlink, occupied, or not a readable directory (as spelled
+// and as folded through a missing component plus ".."), and a
+// target whose staging candidates are all taken (likewise) --
+// but writes
+// nothing, draws no secret, and does not require the parent chain
+// to exist yet (a real run would create the missing components).
 pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std.sys.Random } {
     let files = match plan(options.name, options.template) {
         .Ok(v) => v,
@@ -917,6 +1469,12 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    if parent_is_root(dir) {
+        // Physical root, not just a root spelling: "." in "/"
+        // or ".." in "/tmp" would create the app directly in
+        // the filesystem root, in a dry run preview too.
+        return .Err("--dir '${dir}' would create the app at the filesystem root: choose a parent directory")
+    }
     let target = target_dir(dir, options.name)
     let paths: Vec<str> = []
     for file in files {
@@ -925,10 +1483,94 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std
     if options.template == .Full {
         paths.push("${target}/.env")
     }
+    // Same longest-path bound the writer enforces, checked
+    // before the dry/real split so a preview never promises a
+    // scaffold whose staging sibling cannot be opened: a
+    // parent near the 4096 cap leaves no room for the staging
+    // leaf plus the longest planned file (4095 = PATH_MAX with
+    // its terminator).
+    let longest_planned: u64 = 0
+    for file in files {
+        if file.path.len() > longest_planned {
+            longest_planned = file.path.len()
+        }
+    }
+    if options.template == .Full && longest_planned < 4 {
+        longest_planned = 4
+    }
+    if staging_candidate(target, 99).len() + 1 + longest_planned > 4095 {
+        return .Err("--dir '${display_safe(dir)}' is too deep: the longest generated path would exceed 4095 characters, choose a shallower parent directory")
+    }
+    // Same uncreatable-parent refusal in both modes, before
+    // anything is created: the deepest existing component
+    // (as spelled and as folded through a missing component
+    // plus "..") is where creation lands, and one in which no
+    // permission class carries both write and execute -- a
+    // mode-0555 parent, /proc, /sys, a disjoint 0120 -- cannot
+    // hold the staging sibling or the next missing component.
+    // A dry run previewing success there diverged from the
+    // real run's partway failure.
+    if creation_parent_unwritable(dir) {
+        return .Err("--dir '${dir}' cannot hold a new directory: no permission class (owner, group, or other) carries both write and execute in the directory creation would land in, choose a writable parent directory")
+    }
     if options.dry_run {
-        if !dir.is_empty() && dir != "."
-            && !check_existing_prefixes(dir) {
-            return .Err("parent directory '${dir}' has a component that is not a real directory (a symlinked ancestor is refused): pass the resolved parent path")
+        if !check_existing_prefixes(dir) {
+            return .Err("parent directory '${dir}' has a component that is not a real directory, or is world-writable without the sticky bit (a symlinked ancestor is refused): pass the resolved parent path")
+        }
+        // The target as spelled and as folded: through a
+        // missing component plus ".." ("missing/../app1") the
+        // kernel cannot resolve the spelled target yet, so it
+        // reads absent even when the directory it lands on is
+        // occupied or a symlink -- which a real run then
+        // refuses after creating "missing". The folded spelling
+        // is where the chain physically lands (see fold_path),
+        // so both are classified and either refusal wins.
+        let state = try { target_state(target)? } catch {
+            _ => return .Err("could not inspect target directory '${target}'"),
+        }
+        let folded_state = try { target_state(fold_path(target))? } catch {
+            _ => return .Err("could not inspect target directory '${target}'"),
+        }
+        if state == "symlink" || state == "occupied"
+            || state == "blocked" {
+            return .Err(target_refusal(state, target))
+        }
+        if folded_state == "symlink" || folded_state == "occupied"
+            || folded_state == "blocked" {
+            return .Err(target_refusal(folded_state, target))
+        }
+        // A real run claims a staging sibling exclusively and
+        // fails closed when every candidate is already taken
+        // (killed-run leftovers or plants); a dry run that
+        // previewed success there would diverge from the real
+        // run, so the same exhaustion is refused here. When
+        // the parent does not exist yet no candidate can stand
+        // there and this passes without creating anything.
+        let staging_free = false
+        let attempt: u64 = 0
+        while attempt < 100 && !staging_free {
+            let candidate = staging_candidate(target, attempt)
+            // Spelled and folded, like the target above: every
+            // candidate taken at the folded landing spot
+            // ("missing/../.app1.create-bloodstack-staging*")
+            // exhausts a real run, so it refuses the preview
+            // too instead of reading absent through the missing
+            // component.
+            let taken = match try std.sys.Fs.exists(candidate) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("could not inspect staging candidates beside target '${target}'"),
+            }
+            let folded_taken = match try std.sys.Fs.exists(fold_path(candidate)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("could not inspect staging candidates beside target '${target}'"),
+            }
+            if !taken && !folded_taken {
+                staging_free = true
+            }
+            attempt = attempt + 1
+        }
+        if !staging_free {
+            return .Err("every staging candidate beside target '${target}' already exists: inspect and remove the .${options.name}.create-bloodstack-staging leftovers (one may hold a secret in its .env), then retry")
         }
         return .Ok(Report {
             target,
@@ -942,7 +1584,7 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std
     // what this run created so a later failure rolls the chain
     // back instead of stranding empty directories.
     let created_parents: Vec<Created> = []
-    if !dir.is_empty() && dir != "." {
+    {
         let made = try {
             ensure_parent_chain(dir, mut created_parents)?
             true
@@ -951,7 +1593,7 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std
         }
         if !made {
             rollback([], created_parents)
-            return .Err("could not create parent directory '${dir}': every existing component must be a real directory (a symlinked ancestor is refused, pass the resolved parent path)")
+            return .Err("could not create parent directory '${dir}': every existing component must be a real directory and not world-writable without the sticky bit (a symlinked ancestor is refused, pass the resolved parent path)")
         }
     }
     let state = try { target_state(target)? } catch {
@@ -962,13 +1604,7 @@ pub fn generate(options: Options) -> Result<Report, str> needs { std.sys.Fs, std
     }
     if state == "symlink" || state == "occupied" || state == "blocked" {
         rollback([], created_parents)
-        if state == "symlink" {
-            return .Err("target '${target}' is a symlink: refusing to write through it, choose another name or --dir")
-        }
-        if state == "occupied" {
-            return .Err("target '${target}' already exists and is not empty: choose another name or --dir")
-        }
-        return .Err("target '${target}' exists and is not a readable directory")
+        return .Err(target_refusal(state, target))
     }
     if options.template == .Full {
         let env_file = match generated_env_file(options.name) {

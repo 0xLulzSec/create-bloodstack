@@ -5,5 +5,6 @@ Package {
     toolchain: "0.0.28"
     entry: "create_bloodstack.main"
     caps: [.Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock]
     deps: []
 }
