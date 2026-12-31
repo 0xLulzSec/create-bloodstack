@@ -1,0 +1,295 @@
+namespace create_bloodstack
+
+fn opts(name: str, template: Template, dir: str, dry_run: bool) -> Options {
+    Options { name: name.clone(), template, dir: dir.clone(), dry_run, action: .Create }
+}
+
+fn name_error(name: str) -> str {
+    match validate_name(name) {
+        .Ok(_) => "",
+        .Err(m) => m,
+    }
+}
+
+fn parse_error(args: Vec<str>) -> str {
+    match parse_args(args) {
+        .Ok(_) => "",
+        .Err(m) => m,
+    }
+}
+
+fn plan_paths(name: str, template: Template) -> Vec<str> {
+    let files = match plan(name, template) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let paths: Vec<str> = []
+    for file in files {
+        paths.push(file.path.clone())
+    }
+    move paths
+}
+
+fn has_path(paths: Vec<str>, want: str) -> bool {
+    for path in paths {
+        if path == want {
+            return true
+        }
+    }
+    false
+}
+
+test "valid names derive package names" {
+    assert validate_name("my-app") is .Ok(_)
+    assert package_name("my-app") == "my_app"
+    assert package_name("app2") == "app2"
+    assert name_error("a") == ""
+    assert name_error("shop-api-2") == ""
+}
+
+test "path-shaped names are rejected as traversal" {
+    for bad in ["../evil", "..", ".", "a/b", "a\\b", "/abs", "./app",
+        "app/../evil", ".hidden", "-app", "~/app", "C:app", "a..b"] {
+        let message = name_error(bad)
+        assert message.contains("path")
+    }
+}
+
+test "malformed names are rejected" {
+    for bad in ["", "MyApp", "my_app", "my app", "2app", "app-", "my--app",
+        "app!", "café"] {
+        assert name_error(bad) != ""
+    }
+    assert name_error("std") != ""
+    assert name_error("main") != ""
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert name_error(long) != ""
+}
+
+test "safe relative paths" {
+    assert is_safe_rel_path("main.blood")
+    assert is_safe_rel_path(".env.example")
+    assert is_safe_rel_path("public/style.css")
+    assert !is_safe_rel_path("../evil")
+    assert !is_safe_rel_path("a/../b")
+    assert !is_safe_rel_path("/abs/path")
+    assert !is_safe_rel_path("a//b")
+    assert !is_safe_rel_path("a\\b")
+    assert !is_safe_rel_path("")
+    assert !is_safe_rel_path("./main.blood")
+}
+
+test "target is one segment below the parent" {
+    assert target_dir(".", "my-app") == "my-app"
+    assert target_dir("", "my-app") == "my-app"
+    assert target_dir("apps", "my-app") == "apps/my-app"
+    assert target_dir("apps/", "my-app") == "apps/my-app"
+    assert target_dir("/tmp/work", "my-app") == "/tmp/work/my-app"
+}
+
+test "parse args defaults and options" {
+    let plain = match parse_args(["my-app"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Full, "x", true),
+    }
+    assert plain.name == "my-app"
+    assert plain.template == .Minimal
+    assert plain.dir == "."
+    assert !plain.dry_run
+
+    let full = match parse_args(["new", "shop", "--template=full", "--dir", "apps", "--dry-run"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Minimal, "x", false),
+    }
+    assert full.name == "shop"
+    assert full.template == .Full
+    assert full.dir == "apps"
+    assert full.dry_run
+
+    let api = match parse_args(["shop", "-t", "api", "--dir=apps"]) {
+        .Ok(v) => v,
+        .Err(m) => opts(m, .Minimal, "x", false),
+    }
+    assert api.template == .Api
+    assert api.dir == "apps"
+}
+
+test "parse args actions and errors" {
+    let help = match parse_args(["--help"]) {
+        .Ok(v) => v,
+        .Err(_) => opts("x", .Minimal, ".", false),
+    }
+    assert help.action == .Help
+    let listing = match parse_args(["--list-templates"]) {
+        .Ok(v) => v,
+        .Err(_) => opts("x", .Minimal, ".", false),
+    }
+    assert listing.action == .ListTemplates
+    assert parse_error([]) != ""
+    assert parse_error(["a", "b"]) != ""
+    assert parse_error(["a", "--template"]) != ""
+    assert parse_error(["a", "--template", "huge"]) != ""
+    assert parse_error(["a", "--nope"]) != ""
+    assert parse_error(["../evil"]) != ""
+}
+
+test "template plans have the promised files" {
+    let minimal = plan_paths("my-app", .Minimal)
+    assert minimal.len() == 8
+    for want in ["package.blood", "main.blood", "routes.blood",
+        "pages.blood", "tests.blood", ".env.example", ".gitignore",
+        "README.md"] {
+        assert has_path(minimal, want)
+    }
+    assert !has_path(minimal, "handlers.blood")
+
+    let api = plan_paths("my-app", .Api)
+    assert api.len() == 10
+    assert has_path(api, "models.blood")
+    assert has_path(api, "handlers.blood")
+
+    let full = plan_paths("my-app", .Full)
+    assert full.len() == 14
+    for want in ["config.blood", "middleware.blood", "public/style.css",
+        "public/app.js"] {
+        assert has_path(full, want)
+    }
+}
+
+test "plan substitutes name and package everywhere" {
+    let files = match plan("my-app", .Full) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    assert files.len() == 14
+    for file in files {
+        assert !file.contents.contains("__NAME__")
+        assert !file.contents.contains("__PKG__")
+        assert !file.contents.contains("__TEMPLATE__")
+        assert is_safe_rel_path(file.path)
+    }
+    assert plan("../evil", .Minimal) is .Err(_)
+}
+
+test "dry run writes nothing" {
+    provide { std.sys.MemFs } {
+        let report = match generate(opts("my-app", .Api, ".", true)) {
+            .Ok(v) => v,
+            .Err(m) => Report { target: m, template: .Minimal, dry_run: false, files: [] },
+        }
+        assert report.dry_run
+        assert report.target == "my-app"
+        assert report.files.len() == 10
+        assert !std.sys.Fs.exists("my-app")?
+    }
+}
+
+test "generate writes the minimal skeleton" {
+    provide { std.sys.MemFs } {
+        let report = match generate(opts("my-app", .Minimal, ".", false)) {
+            .Ok(v) => v,
+            .Err(m) => Report { target: m, template: .Full, dry_run: true, files: [] },
+        }
+        assert !report.dry_run
+        assert report.files.len() == 8
+        let pkg = std.sys.Fs.read_text("my-app/package.blood")?
+        assert pkg.contains("name: \"my_app\"")
+        assert pkg.contains("entry: \"my_app.main\"")
+        let main = std.sys.Fs.read_text("my-app/main.blood")?
+        assert main.contains("namespace my_app")
+        let env = std.sys.Fs.read_text("my-app/.env.example")?
+        assert env.contains("APP_NAME=my-app")
+        let readme = std.sys.Fs.read_text("my-app/README.md")?
+        assert readme.contains("# my-app")
+        assert readme.contains("minimal")
+        assert std.sys.Fs.exists("my-app/routes.blood")?
+        assert std.sys.Fs.exists("my-app/pages.blood")?
+    }
+}
+
+test "generate refuses an occupied target and keeps its files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("my-app")?
+        std.sys.write_text("my-app/keep.txt", "keep me")?
+        let result = generate(opts("my-app", .Minimal, ".", false))
+        assert result is .Err(_)
+        assert std.sys.Fs.read_text("my-app/keep.txt")? == "keep me"
+        assert !std.sys.Fs.exists("my-app/package.blood")?
+    }
+}
+
+test "generate accepts an existing empty directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("apps/my-app")?
+        let result = generate(opts("my-app", .Minimal, "apps", false))
+        assert result is .Ok(_)
+        assert std.sys.Fs.exists("apps/my-app/main.blood")?
+    }
+}
+
+test "generate rejects traversal before writing" {
+    provide { std.sys.MemFs } {
+        for bad in ["../evil", "a/b", "..", "/abs"] {
+            assert generate(opts(bad, .Full, ".", false)) is .Err(_)
+        }
+        assert !std.sys.Fs.exists("evil")?
+        assert !std.sys.Fs.exists("a")?
+    }
+}
+
+test "generate into a temp directory verifies every template" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack", { base =>
+        let cases = [
+            ("mini-app", Template.Minimal, 8u64),
+            ("api-app", Template.Api, 10u64),
+            ("full-app", Template.Full, 14u64),
+        ]
+        for entry in cases {
+            let report = match generate(opts(entry.0, entry.1, base, false)) {
+                .Ok(v) => v,
+                .Err(m) => Report { target: m, template: .Minimal, dry_run: true, files: [] },
+            }
+            assert !report.dry_run
+            assert report.files.len() == entry.2
+            for path in report.files {
+                assert std.sys.Fs.exists(path)?
+                let contents = std.sys.Fs.read_text(path)?
+                assert !contents.is_empty()
+                assert !contents.contains("__NAME__")
+                assert !contents.contains("__PKG__")
+            }
+            let pkg = std.sys.Fs.read_text("${report.target}/package.blood")?
+            assert pkg.contains("toolchain: \"0.0.28\"")
+            let routes = std.sys.Fs.read_text("${report.target}/routes.blood")?
+            assert routes.contains("/health")
+            let env = std.sys.Fs.read_text("${report.target}/.env.example")?
+            assert env.contains("APP_NAME=${entry.0}")
+        }
+        let handlers = std.sys.Fs.read_text("${base}/api-app/handlers.blood")?
+        assert handlers.contains("/api/items")
+        let models = std.sys.Fs.read_text("${base}/api-app/models.blood")?
+        assert models.contains("struct Item")
+        let config = std.sys.Fs.read_text("${base}/full-app/config.blood")?
+        assert config.contains("config_from_env")
+        let style = std.sys.Fs.read_text("${base}/full-app/public/style.css")?
+        assert style.contains("font-family")
+        })?
+    }
+}
+
+test "dry run into a temp directory leaves it empty" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("create-bloodstack-dry", { base =>
+        let report = match generate(opts("ghost-app", .Full, base, true)) {
+            .Ok(v) => v,
+            .Err(m) => Report { target: m, template: .Minimal, dry_run: false, files: [] },
+        }
+        assert report.dry_run
+        assert report.files.len() == 14
+        assert !std.sys.Fs.exists("${base}/ghost-app")?
+        let entries = std.sys.Fs.list(base)?
+        assert entries.is_empty()
+        })?
+    }
+}

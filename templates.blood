@@ -1,0 +1,502 @@
+namespace create_bloodstack
+
+// Template tables for the generated application skeleton.
+//
+// Each entry is a fixed relative path plus its file contents.
+// __NAME__ is the directory name (my-app), __PKG__ the package and
+// namespace name (my_app), and __TEMPLATE__ the template name; the
+// planner in scaffold.blood substitutes them before writing.
+//
+// The generated code uses only the Blood standard library, so a fresh
+// skeleton checks, tests, and runs with no downloads:
+//   blood test
+//   blood run
+
+fn file(path: str, contents: str) -> PlannedFile {
+    PlannedFile { path: path.clone(), contents: contents.clone() }
+}
+
+fn package_file(caps: str) -> PlannedFile {
+    file("package.blood", "/// __NAME__ application package.\nPackage {\n    name: \"__PKG__\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.28\"\n    entry: \"__PKG__.main\"\n    caps: [${caps}]\n    deps: []\n}\n")
+}
+
+fn gitignore_file() -> PlannedFile {
+    file(".gitignore", r#".env
+*.log
+dist/
+"#)
+}
+
+fn env_file(extra: str) -> PlannedFile {
+    file(".env.example", "# Copy to .env and adjust for your environment.\nAPP_NAME=__NAME__\nAPP_ENV=development\nPORT=3000\n${extra}")
+}
+
+fn routes_file() -> PlannedFile {
+    file("routes.blood", r#"namespace __PKG__
+
+// The route table for __NAME__. Add a row here, then handle it in
+// pages.blood (HTML) or handlers.blood (JSON) when your template
+// includes one.
+
+pub struct Route {
+    pub method: str,
+    pub path: str,
+    pub handler: str,
+}
+
+pub fn routes() -> Vec<Route> {
+    [
+        Route { method: "GET", path: "/", handler: "pages.home" },
+        Route { method: "GET", path: "/about", handler: "pages.about" },
+        Route { method: "GET", path: "/health", handler: "health" },
+        Route { method: "GET", path: "/api/items", handler: "items.list" },
+    ]
+}
+
+pub fn find_route(method: str, path: str) -> Option<Route> {
+    for route in routes() {
+        if route.method == method && route.path == path {
+            return .Some(route)
+        }
+    }
+    .None
+}
+"#)
+}
+
+fn pages_file() -> PlannedFile {
+    file("pages.blood", r#"namespace __PKG__
+
+// HTML pages for __NAME__, returned as plain strings so they can be
+// tested without a server and rendered by any HTTP layer you add.
+
+pub fn home_page() -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>__NAME__</title></head>\n<body><h1>__NAME__</h1><p>Your new application is running.</p></body>\n</html>\n"
+}
+
+pub fn about_page() -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>About - __NAME__</title></head>\n<body><h1>About</h1><p>Describe __NAME__ here.</p></body>\n</html>\n"
+}
+
+pub fn not_found_page(path: str) -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Not found</title></head>\n<body><h1>Not found</h1><p>No page at ${path}.</p></body>\n</html>\n"
+}
+"#)
+}
+
+fn pages_full_file() -> PlannedFile {
+    file("pages.blood", r#"namespace __PKG__
+
+// HTML pages for __NAME__ with a shared layout. Pages are plain
+// strings, so they can be tested without a server and rendered by
+// any HTTP layer you add.
+
+pub fn layout(title: str, body: str) -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>${title} - __NAME__</title><link rel=\"stylesheet\" href=\"/public/style.css\"></head>\n<body><header><a href=\"/\">__NAME__</a> <a href=\"/about\">About</a></header><main>${body}</main><script src=\"/public/app.js\"></script></body>\n</html>\n"
+}
+
+pub fn home_page() -> str {
+    layout("Home", "<h1>__NAME__</h1><p>Your new application is running.</p>")
+}
+
+pub fn about_page() -> str {
+    layout("About", "<h1>About</h1><p>Describe __NAME__ here.</p>")
+}
+
+pub fn not_found_page(path: str) -> str {
+    layout("Not found", "<h1>Not found</h1><p>No page at ${path}.</p>")
+}
+"#)
+}
+
+fn main_minimal_file() -> PlannedFile {
+    file("main.blood", r#"namespace __PKG__
+
+// Entry point for __NAME__. Prints the route table and the home page
+// so a fresh skeleton does something visible; wire routes() and the
+// page functions into your HTTP layer when you add one.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("__NAME__\n\nRoutes:\n")?
+    for route in routes() {
+        std.sys.Stdio.write_out("  ${route.method} ${route.path} -> ${route.handler}\n")?
+    }
+    std.sys.Stdio.write_out("\n${home_page()}")?
+}
+"#)
+}
+
+fn models_file() -> PlannedFile {
+    file("models.blood", r#"namespace __PKG__
+
+// Domain model for __NAME__. Replace Item with your own records and
+// keep persistence behind functions like sample_items() so handlers
+// and tests stay independent of storage.
+
+pub struct Item {
+    pub id: u64,
+    pub title: str,
+    pub done: bool,
+}
+
+pub fn sample_items() -> Vec<Item> {
+    [
+        Item { id: 1, title: "First item", done: false },
+        Item { id: 2, title: "Second item", done: true },
+    ]
+}
+
+pub fn json_escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+pub fn item_json(item: Item) -> str {
+    "{\"id\":${item.id},\"title\":\"${json_escape(item.title)}\",\"done\":${item.done}}"
+}
+
+pub fn items_json(items: Vec<Item>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(item_json(item))
+    }
+    out.push("]")
+    move out
+}
+"#)
+}
+
+fn handlers_file() -> PlannedFile {
+    file("handlers.blood", r#"namespace __PKG__
+
+// Request handlers for __NAME__. handle() is a pure function from
+// method and path to a Response, so it is easy to test and to mount
+// behind any HTTP layer.
+
+pub struct Response {
+    pub status: u64,
+    pub content_type: str,
+    pub body: str,
+}
+
+pub fn json_response(status: u64, body: str) -> Response {
+    Response { status, content_type: "application/json", body: body.clone() }
+}
+
+pub fn html_response(status: u64, body: str) -> Response {
+    Response { status, content_type: "text/html; charset=utf-8", body: body.clone() }
+}
+
+pub fn handle(method: str, path: str) -> Response {
+    if method == "GET" && path == "/health" {
+        json_response(200, "{\"ok\":true,\"app\":\"__NAME__\"}")
+    } else if method == "GET" && path == "/api/items" {
+        json_response(200, items_json(sample_items()))
+    } else if method == "GET" && path == "/" {
+        html_response(200, home_page())
+    } else if method == "GET" && path == "/about" {
+        html_response(200, about_page())
+    } else {
+        json_response(404, "{\"error\":\"not found\",\"path\":\"${json_escape(path)}\"}")
+    }
+}
+"#)
+}
+
+fn main_api_file() -> PlannedFile {
+    file("main.blood", r#"namespace __PKG__
+
+// Entry point for __NAME__. Dispatches a few sample requests through
+// handle() so a fresh skeleton does something visible; wire handle()
+// into your HTTP layer when you add one.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("__NAME__\n\nRoutes:\n")?
+    for route in routes() {
+        std.sys.Stdio.write_out("  ${route.method} ${route.path} -> ${route.handler}\n")?
+    }
+    let health = handle("GET", "/health")
+    std.sys.Stdio.write_out("\nGET /health -> ${health.status} ${health.body}\n")?
+    let items = handle("GET", "/api/items")
+    std.sys.Stdio.write_out("GET /api/items -> ${items.status} ${items.body}\n")?
+}
+"#)
+}
+
+fn config_file() -> PlannedFile {
+    file("config.blood", r#"namespace __PKG__
+
+// Runtime configuration for __NAME__, read from the environment with
+// development defaults. See .env.example for the variable names.
+
+pub struct Config {
+    pub app_name: str,
+    pub env: str,
+    pub port: u64,
+}
+
+pub fn default_config() -> Config {
+    Config { app_name: "__NAME__", env: "development", port: 3000 }
+}
+
+pub fn parse_port(text: str, fallback: u64) -> u64 {
+    let port = std.num.parse_u64(text) ?? fallback
+    if port == 0 || port > 65535 {
+        fallback
+    } else {
+        port
+    }
+}
+
+pub fn config_from_env() -> Config needs { std.sys.Env } {
+    let config = default_config()
+    config.app_name = std.sys.Env.var("APP_NAME") ?? config.app_name
+    config.env = std.sys.Env.var("APP_ENV") ?? config.env
+    let port_text = std.sys.Env.var("PORT") ?? "3000"
+    config.port = parse_port(port_text, config.port)
+    move config
+}
+"#)
+}
+
+fn middleware_file() -> PlannedFile {
+    file("middleware.blood", r#"namespace __PKG__
+
+// Cross-cutting helpers for __NAME__: request logging format and the
+// response headers every page and API reply should carry.
+
+pub fn request_line(method: str, path: str, status: u64) -> str {
+    "${method} ${path} ${status}"
+}
+
+pub fn security_headers() -> Vec<str> {
+    [
+        "x-content-type-options: nosniff",
+        "x-frame-options: DENY",
+        "referrer-policy: no-referrer",
+    ]
+}
+
+pub fn dispatch(method: str, path: str) -> Response {
+    let response = handle(method, path)
+    response
+}
+"#)
+}
+
+fn main_full_file() -> PlannedFile {
+    file("main.blood", r#"namespace __PKG__
+
+// Entry point for __NAME__. Loads config, prints the route table,
+// and dispatches a few sample requests through the middleware layer
+// so a fresh skeleton does something visible; wire dispatch() into
+// your HTTP layer when you add one.
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let config = config_from_env()
+    std.sys.Stdio.write_out("${config.app_name} (${config.env}) on port ${config.port}\n\nRoutes:\n")?
+    for route in routes() {
+        std.sys.Stdio.write_out("  ${route.method} ${route.path} -> ${route.handler}\n")?
+    }
+    let health = dispatch("GET", "/health")
+    std.sys.Stdio.write_out("\n${request_line("GET", "/health", health.status)} ${health.body}\n")?
+    let items = dispatch("GET", "/api/items")
+    std.sys.Stdio.write_out("${request_line("GET", "/api/items", items.status)} ${items.body}\n")?
+}
+"#)
+}
+
+fn tests_minimal_file() -> PlannedFile {
+    file("tests.blood", r#"namespace __PKG__
+
+test "route table has home and health" {
+    assert find_route("GET", "/") is .Some(_)
+    assert find_route("GET", "/health") is .Some(_)
+    assert find_route("POST", "/") is .None
+    assert routes().len() == 4
+}
+
+test "pages render the app name" {
+    assert home_page().contains("__NAME__")
+    assert about_page().contains("About")
+    assert not_found_page("/nope").contains("/nope")
+}
+"#)
+}
+
+fn tests_api_file() -> PlannedFile {
+    file("tests.blood", r#"namespace __PKG__
+
+test "route table has home and health" {
+    assert find_route("GET", "/") is .Some(_)
+    assert find_route("GET", "/health") is .Some(_)
+    assert find_route("POST", "/") is .None
+    assert routes().len() == 4
+}
+
+test "pages render the app name" {
+    assert home_page().contains("__NAME__")
+    assert about_page().contains("About")
+    assert not_found_page("/nope").contains("/nope")
+}
+
+test "health handler reports ok" {
+    let response = handle("GET", "/health")
+    assert response.status == 200
+    assert response.body.contains("\"ok\":true")
+}
+
+test "items handler returns the sample model as json" {
+    let response = handle("GET", "/api/items")
+    assert response.status == 200
+    assert response.content_type == "application/json"
+    assert response.body.contains("First item")
+}
+
+test "unknown path is a json 404" {
+    let response = handle("GET", "/nope")
+    assert response.status == 404
+    assert response.body.contains("not found")
+}
+
+test "json escaping covers quotes and newlines" {
+    assert json_escape("a\"b\nc") == "a\\\"b\\nc"
+}
+"#)
+}
+
+fn tests_full_file() -> PlannedFile {
+    file("tests.blood", r#"namespace __PKG__
+
+test "route table has home and health" {
+    assert find_route("GET", "/") is .Some(_)
+    assert find_route("GET", "/health") is .Some(_)
+    assert find_route("POST", "/") is .None
+    assert routes().len() == 4
+}
+
+test "pages render through the layout" {
+    assert home_page().contains("__NAME__")
+    assert home_page().contains("/public/style.css")
+    assert about_page().contains("About")
+    assert not_found_page("/nope").contains("/nope")
+}
+
+test "health handler reports ok" {
+    let response = handle("GET", "/health")
+    assert response.status == 200
+    assert response.body.contains("\"ok\":true")
+}
+
+test "items handler returns the sample model as json" {
+    let response = handle("GET", "/api/items")
+    assert response.status == 200
+    assert response.content_type == "application/json"
+    assert response.body.contains("First item")
+}
+
+test "unknown path is a json 404" {
+    let response = handle("GET", "/nope")
+    assert response.status == 404
+    assert response.body.contains("not found")
+}
+
+test "config defaults and port parsing" {
+    let config = default_config()
+    assert config.app_name == "__NAME__"
+    assert config.port == 3000
+    assert parse_port("8080", 3000) == 8080
+    assert parse_port("nope", 3000) == 3000
+    assert parse_port("99999", 3000) == 3000
+}
+
+test "middleware formats request lines and headers" {
+    assert request_line("GET", "/health", 200) == "GET /health 200"
+    assert security_headers().len() == 3
+    assert dispatch("GET", "/health").status == 200
+}
+"#)
+}
+
+fn readme_file(layout: str, extra: str) -> PlannedFile {
+    file("README.md", "# __NAME__\n\nA new application in pure Blood, generated from the `__TEMPLATE__` template.\n\n## Run\n\n```bash\nblood test\nblood run\n```\n\nCopy `.env.example` to `.env` and adjust the values for your\nenvironment. The entry point prints the route table and a few\nsample responses; wire the route and handler functions into your\nHTTP layer when you add one.\n\n## Layout\n\n${layout}\n${extra}## License\n\nMIT. Add a LICENSE file with your own copyright line.\n")
+}
+
+fn style_file() -> PlannedFile {
+    file("public/style.css", r#"body {
+  font-family: system-ui, sans-serif;
+  margin: 2rem auto;
+  max-width: 44rem;
+  padding: 0 1rem;
+  line-height: 1.5;
+}
+
+header a {
+  margin-right: 1rem;
+}
+"#)
+}
+
+fn script_file() -> PlannedFile {
+    file("public/app.js", r#""use strict";
+console.log("__NAME__");
+"#)
+}
+
+// The fixed file table for each template, in write order.
+pub fn template_files(template: Template) -> Vec<PlannedFile> {
+    match template {
+        .Minimal => [
+            package_file(".Stdio"),
+            main_minimal_file(),
+            routes_file(),
+            pages_file(),
+            tests_minimal_file(),
+            env_file(""),
+            gitignore_file(),
+            readme_file(
+                "- `main.blood` — entry point\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages as plain strings\n- `tests.blood` — route and page tests\n- `.env.example` — environment variables\n",
+                "",
+            ),
+        ],
+        .Api => [
+            package_file(".Stdio"),
+            main_api_file(),
+            routes_file(),
+            pages_file(),
+            models_file(),
+            handlers_file(),
+            tests_api_file(),
+            env_file(""),
+            gitignore_file(),
+            readme_file(
+                "- `main.blood` — entry point with sample dispatches\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages as plain strings\n- `models.blood` — domain records and JSON encoding\n- `handlers.blood` — pure method-and-path request handlers\n- `tests.blood` — route, page, and handler tests\n- `.env.example` — environment variables\n",
+                "Handlers are pure functions from method and path to a response,\nso they test without a server and mount behind any HTTP layer.\n\n",
+            ),
+        ],
+        .Full => [
+            package_file(".Env, .Stdio"),
+            main_full_file(),
+            routes_file(),
+            pages_full_file(),
+            models_file(),
+            handlers_file(),
+            config_file(),
+            middleware_file(),
+            tests_full_file(),
+            env_file("DATABASE_URL=sqlite://./app.db\nSESSION_SECRET=change-me-in-production\n"),
+            gitignore_file(),
+            style_file(),
+            script_file(),
+            readme_file(
+                "- `main.blood` — entry point with sample dispatches\n- `routes.blood` — the route table\n- `pages.blood` — HTML pages with a shared layout\n- `models.blood` — domain records and JSON encoding\n- `handlers.blood` — pure method-and-path request handlers\n- `config.blood` — environment configuration with defaults\n- `middleware.blood` — request logging and response headers\n- `public/` — static stylesheet and script\n- `tests.blood` — route, page, handler, and config tests\n- `.env.example` — environment variables\n",
+                "Handlers are pure functions from method and path to a response,\nso they test without a server and mount behind any HTTP layer.\nSet a real `SESSION_SECRET` in `.env` before deploying.\n\n",
+            ),
+        ],
+    }
+}

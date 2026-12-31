@@ -1,0 +1,47 @@
+namespace create_bloodstack
+
+// Command-line entry point. All decisions live in scaffold.blood
+// (parse_args, plan, generate); this file only prints results.
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let options = match parse_args(std.os.args()) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.eprintln("error: ${m}\n")
+            std.sys.Stdio.eprintln(usage())
+            fail std.sys.IoError { kind: .Invalid, path: "create-bloodstack" }
+        }
+    }
+    match options.action {
+        .Help => std.sys.Stdio.write_out(usage())?,
+        .Version => std.sys.Stdio.write_out("create-bloodstack ${version()}\n")?,
+        .ListTemplates => {
+            std.sys.Stdio.write_out("Templates:\n")?
+            for template in [Template.Minimal, Template.Api, Template.Full] {
+                std.sys.Stdio.write_out("  ${template_name(template)} — ${template_summary(template)}\n")?
+            }
+        }
+        .Create => {
+            let report = match generate(options) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    std.sys.Stdio.eprintln("error: ${m}")
+                    fail std.sys.IoError { kind: .Invalid, path: "create-bloodstack" }
+                }
+            }
+            if report.dry_run {
+                std.sys.Stdio.write_out("Dry run: would create ${report.target}/ from the ${template_name(report.template)} template\n")?
+                for path in report.files {
+                    std.sys.Stdio.write_out("  would create ${path}\n")?
+                }
+                std.sys.Stdio.write_out("Nothing was written. Run again without --dry-run to create it.\n")?
+            } else {
+                std.sys.Stdio.write_out("Created ${report.target}/ from the ${template_name(report.template)} template\n")?
+                for path in report.files {
+                    std.sys.Stdio.write_out("  create ${path}\n")?
+                }
+                std.sys.Stdio.write_out("\nNext steps:\n  cd ${report.target}\n  blood test\n  blood run\n")?
+            }
+        }
+    }
+}
