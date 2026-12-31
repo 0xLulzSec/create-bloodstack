@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.28
+        run: |
+          set -euo pipefail
+          asset="blood-0.0.28-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$asset" "https://github.com/0xLulzSec/Blood/releases/download/v0.0.28/$asset"
+          echo "4e34c0dc06c5ecba1b6a7e8b40ebcbe5eaee6bf1ad9c7d7f3a0e24c3d60e4ee2  $asset" | sha256sum --check --strict -
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood-0.0.28"
+          tar -xzf "$asset" -C "$HOME/.local/opt/blood-0.0.28" --strip-components=1
+          blood_bin="$(find "$HOME/.local/opt/blood-0.0.28" -type f -name blood -print -quit)"
+          test -n "$blood_bin"
+          chmod +x "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+      - name: Check
+        run: blood check .
+      - name: Test
+        run: blood test .
