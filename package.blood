@@ -1,8 +1,8 @@
 /// CLI scaffolding in pure Blood that generates a new application skeleton from minimal, api, or full templates.
 Package {
     name: "create_bloodstack"
-    version: "0.1.1"
-    toolchain: "0.0.28"
+    version: "0.1.2"
+    toolchain: "0.0.29"
     entry: "create_bloodstack.main"
     caps: [.Env, .Fs, .Random, .Stdio]
     test_caps: [.Clock]
