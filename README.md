@@ -9,28 +9,44 @@ soon as it is created.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. This is a program, not a library dependency: clone the repository and run it from that local checkout (vendor the checkout next to your project if you keep it alongside your app). Its manifest declares caps `[.Env, .Fs, .Random, .Stdio]` and no FFI
-(`.Random` mints the full template's session secret).
+create-bloodstack is distributed as a checksum-pinned release
+tarball with a standalone binary, the way `create-*` scaffolders
+are usually shipped. A maintainer builds it from a clean tree:
 
-Which published shape it gets is an owner decision still to be made;
-the candidates, none of which exists yet:
+```bash
+scripts/package-release.sh            # dist-out/create-bloodstack-0.2.0.tar.gz
+scripts/package-release.sh --source-only   # no binary; needs Blood at run time
+```
 
-- **Binary release** — prebuilt `create-bloodstack` executables per
-  platform attached to a tagged release, downloaded and put on
-  `PATH`, the way `create-*` scaffolders are usually distributed.
-  Needs a release pipeline and per-platform artifacts.
-- **`blood pkg` dependency** — `blood pkg add
-  github:0xLulzSec/create-bloodstack@vX.Y.Z` like the Bloodstack
-  libraries. That installs it as a dependency of another package,
-  not as a command on `PATH`, and a fetched package's entry point
-  needs its capabilities granted by the consumer, so this shape
-  fits embedding the scaffolder more than running it.
-- **Source only** — keep the clone-and-run / build-it-yourself flow
-  and pin nothing. Zero pipeline, but every user needs a Blood
-  toolchain and a checkout.
+The build is deterministic (tracked files only, sorted, normalized
+owners/modes/timestamps), refuses a dirty tree or a stale/incomplete
+`SHA256SUMS`, and prints the tarball SHA-256. Install verifies that
+pinned checksum before opening the archive, rejects traversal,
+absolute, symlink/hardlink, device, and setuid entries, verifies
+every extracted file against the tarball's own complete
+`SHA256SUMS`, checks the package and CLI versions match the
+tarball name, and only then atomically publishes
+`$prefix/lib/create-bloodstack-0.2.0/` with a
+`$prefix/bin/create-bloodstack` launcher:
 
-Until the owner picks one and a tag exists, this README deliberately
-carries no version pin.
+```bash
+./install.sh --tarball create-bloodstack-0.2.0.tar.gz \
+    --sha256 <sha256 printed by package-release.sh> \
+    --prefix "$HOME/.local"
+create-bloodstack my-app --template full
+```
+
+There is no unverified install path: no `--sha256`, no install; an
+existing install of the same version is refused, never overwritten;
+a symlinked prefix component is refused. The default tarball's
+launcher execs the bundled standalone binary and needs no Blood
+toolchain. A `--source-only` tarball's launcher runs the installed
+package through your Blood toolchain (`BLOOD_BIN` or `blood` on
+`PATH`, 0.0.29+) and rewrites a relative `--dir` against your
+working directory so scaffolding never lands inside the install
+tree. Its manifest declares caps `[.Env, .Fs, .Random, .Stdio]`
+and no FFI (`.Random` mints the full template's session secret).
+Adversarial distribution tests live in `dist/test_distribution.py`.
 
 ## Usage
 
@@ -92,19 +108,7 @@ Everything in api, plus `config.blood` (environment configuration:
 defaults, then `.env` file parsing, then the process environment,
 which wins; port validation; production validation),
 `middleware.blood` (request-line logging format, security headers,
-dispatch), layout-based pages, static assets in `public/`, and
-`server.blood` — a real HTTP/1.1 server over `std.sys.Net`, so
-`blood run` actually serves `/`, `/about`, `/health`, `/api/items`,
-and the static assets through `dispatch()`. The generated package
-still declares `deps: []`, honestly: the standard library provides
-the socket, so no download is needed, and its caps gain `.Net`.
-Honest limits of that starter server: it binds `127.0.0.1` only
-(put a reverse proxy in front to expose it), serves one connection
-at a time, answers `Connection: close`, reads at most 16 KiB of
-request head, serves GET and HEAD only (other methods get 405),
-ignores request bodies, has no TLS, and serves static files from
-an exact allowlist (`/public/style.css`, `/public/app.js`) so no
-user-controlled path reaches the filesystem. The
+dispatch), layout-based pages, static assets in `public/`, and `server.blood`: a real HTTP/1.1 server on `std.sys.Net` (127.0.0.1 only, sequential, `Connection: close`, GET/HEAD, no TLS, request bodies ignored; static files are an exact allowlist, so a request path never touches the filesystem). Security headers are applied to every response and request logging is sanitized against CRLF/terminal injection. The
 environment example gains `DATABASE_URL` and `SESSION_SECRET`
 entries. The scaffolder also writes a real `.env` holding a fresh
 random `SESSION_SECRET` (32 operating-system bytes, hex) — that
@@ -157,13 +161,59 @@ the generated files.
   `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`), which Blood
   rejects as package names.
 - `--dir` may not resolve to the filesystem root, however spelled
-  (`/`, `//`, `/.`, `/tmp/..`); relative parents such as `..` stay
-  your explicit choice.
+  (`/`, `//`, `/.`, `/tmp/..`) or reached (`--dir .` while in
+  `/`, `--dir ..` while in `/tmp`), and the writer itself
+  refuses a target sitting directly in the root however spelled
+  (`/app`, `//app`, `/./app`, `/tmp/../app`) or reached. Other
+  relative parents such as `..` stay your explicit choice.
+  `--dir` is capped at 4096 characters, each component at 255,
+  and the parent must leave room for the staging sibling plus
+  the longest generated file within 4095 characters; control,
+  bidi, and invisible format characters in `--dir` are refused
+  because the path is echoed in reports and errors.
+- Directory modes never widen past `0755`, however permissive
+  your umask: created parent components, the staging directory,
+  and planned subdirectories are capped, so `umask 0` cannot
+  leave a world-writable app directory around the mode-`0600`
+  `.env`. Staging inherits a pre-existing empty target's mode
+  with group/other write and special bits stripped and owner
+  `rwx` guaranteed, so a private `0700` target stays `0700`
+  and a `0777` one is capped to `0755`. An ancestor directory
+  that is world-writable without the sticky bit — the working
+  directory included — is refused, because anyone could swap
+  staging or target entries inside it between checks; a sticky
+  world-writable ancestor such as `/tmp` stays usable.
 - Error messages sanitize echoed input, so a name or option
   carrying terminal escape sequences cannot inject them into your
   terminal.
+- A creation parent in which no permission class carries
+  both write and execute — a mode-`0555` or `0111` parent,
+  `/proc`, `/sys`, or a disjoint mode such as `0120` (owner
+  execute, group write), `0520`, or sticky `01102`, where
+  creating an entry is impossible for every class — is
+  refused in dry and real runs alike, judged at the deepest
+  existing component of the parent chain as spelled and as
+  folded through a missing component plus `..`
+  (`--dir missing/../ro`, `--dir ro/sub/deep`), before
+  anything is created. The refusal is by policy, so it
+  applies even to a caller the kernel would have let write
+  into a merely mode-read-only directory; a read-only
+  ancestor above a writable deepest component stays allowed,
+  since creation lands in the deepest component, not the
+  ancestor.
 - `--dry-run` performs the same validation and planning, prints the
-  full file list, writes nothing, and draws no secret.
+  full file list, writes nothing, and draws no secret. A target
+  that is a symlink, already occupied, or not a readable directory
+  is refused in a dry run exactly as in a real run — including one
+  landed on through a missing component plus `..`
+  (`--dir missing/..`), as is a target whose staging candidates
+  are all taken; a parent chain that does not exist yet is fine
+  to preview. What a preview cannot prove from mode bits
+  alone: a parent writable by someone else but not by you,
+  a read-only mount or immutable directory still carrying
+  write bits, and an extreme umask that strips the created
+  directories' owner bits — those still fail the real run
+  (rolled back) after a successful preview.
 - The skeleton is written into an exclusively created staging
   sibling (`.<name>.create-bloodstack-staging`) and renamed onto
   the target only when complete, so the target only ever appears
@@ -191,9 +241,13 @@ the generated files.
   directories this run created (identity-checked against what
   the kernel reported at creation, removed in reverse order,
   directories only while still empty), including any `--dir`
-  parent-chain components this run created. Pre-existing user
-  files and directories — including a planted file at a planned
-  path and a pre-existing empty target — are never removed.
+  parent-chain components this run created. A file edited after
+  this run created it — even rewritten at the same length with
+  its modification time restored, which its status-change time
+  betrays — is left in place rather than rolled back.
+  Pre-existing user files and directories — including a planted
+  file at a planned path and a pre-existing empty target — are
+  never removed.
 - The generated full app's production check fails closed on
   spelling variants (`Production`, `PRODUCTION`, `prod`), a
   byte-order mark before `APP_ENV` does not hide it, and weak
@@ -209,11 +263,8 @@ blood run
 ```
 
 For `full`, `.env` already exists with a generated secret; adjust
-it in place and never commit it, and `blood run` starts the HTTP
-server on `http://127.0.0.1:3000/` (`PORT` in `.env` changes the
-port; Ctrl-C stops it). For the other templates, copy
-`.env.example` to `.env` and adjust the values; they have no HTTP
-server and print sample output instead. Routes live in
+it in place and never commit it. For the other templates, copy
+`.env.example` to `.env` and adjust the values. Routes live in
 `routes.blood`; add a row there, then
 handle it in `pages.blood` for HTML or `handlers.blood` for JSON.
 
@@ -223,13 +274,15 @@ handle it in `pages.blood` for HTML or `handlers.blood` for JSON.
 blood check
 blood test    # validation, parsing, plans, dry-run, temp-dir generation
 bash ci-smoke.sh  # build the CLI, scaffold every template, check/test/run each app
+python3 -m unittest discover -s dist -v  # distribution + installer attacks
+scripts/package-release.sh  # deterministic checksum-pinned release tarball
 blood run -- demo-app --template full --dry-run
 ```
 
 The test suite generates all three templates into a temporary
 directory and verifies every file, and separately proves that a dry
 run leaves the target untouched. Invalid input and refused targets
-print an error and exit nonzero. Requires Blood 0.0.28+. Blood is
+print an error and exit nonzero. Requires Blood 0.0.29+. Blood is
 pre-alpha; APIs may change with the language.
 
 ## License

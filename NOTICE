@@ -1,0 +1,8 @@
+create-bloodstack (create_bloodstack)
+Copyright (c) 2026 Bloodstack contributors
+
+SPDX-License-Identifier: MIT
+License text: see LICENSE in this repository.
+
+Third-party dependencies: none declared in package.blood (deps: []).
+Vendored third-party code: see vendor/ if present; otherwise none.

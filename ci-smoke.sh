@@ -92,7 +92,7 @@ expect_rc 0 "blood build --release" build_cli
 BIN="$TMP/create-bloodstack"
 
 expect_rc 0 "--version" "$BIN" --version
-grep -qx 'create-bloodstack 0.1.0' "$TMP/out.txt" \
+grep -qx 'create-bloodstack 0.2.0' "$TMP/out.txt" \
   || { echo "SMOKE FAIL: --version output"; cat "$TMP/out.txt"; fails=$((fails+1)); }
 expect_rc 0 "--list-templates" "$BIN" --list-templates
 grep -q 'minimal' "$TMP/out.txt" && grep -q 'api' "$TMP/out.txt" \
@@ -261,6 +261,16 @@ executed=$((executed+1))
   || { echo "SMOKE FAIL: scaffold wrote through ancestor symlink"; ls -la "$TMP/outside-empty"; fails=$((fails+1)); }
 expect_rc 1 "literal tilde parent refused" "$BIN" app1 --dir '~/apps' --dry-run
 
+# A dry run validates the target exactly like a real run: a
+# symlinked or occupied target is refused, not previewed.
+expect_rc 1 "symlinked target dry-run refused" \
+  "$BIN" link-app --dir "$TMP/parent" --dry-run
+expect_rc 1 "occupied target dry-run refused" \
+  "$BIN" smoke-api --template api --dir "$TMP/apps" --dry-run
+long_dir="$(printf 'a/%.0s' $(seq 1 2100))"
+expect_rc 1 "overlong dir refused" "$BIN" app1 --dir "$long_dir" --dry-run
+unset long_dir
+
 # A staging leftover from a killed run is stepped around: the
 # retry succeeds, the leftover is neither reused nor deleted,
 # and no new staging directory remains.
@@ -275,6 +285,165 @@ assert_file "$TMP/apps/.retry-app.create-bloodstack-staging/.env" \
 executed=$((executed+1))
 [ ! -e "$TMP/apps/.retry-app.create-bloodstack-staging-1" ] \
   || { echo "SMOKE FAIL: staging directory left behind"; fails=$((fails+1)); }
+
+# Round 6 mode/ancestor/root residuals. A permissive umask must
+# not leave group/other-writable directories around the secret:
+# created parents, the app directory, and its subdirectories
+# are capped at 0755.
+assert_no_shared_write() { # path label
+  executed=$((executed+1))
+  local m
+  m="$(stat -c %a "$1")"
+  if [ $((8#$m & 18)) -ne 0 ]; then
+    echo "SMOKE FAIL: $2: mode $m is group/other-writable"
+    fails=$((fails+1))
+  fi
+}
+scaffold_umask0() {
+  (umask 000; "$BIN" umask-app --template full --dir "$TMP/umask-parent/sub")
+}
+expect_rc 0 "scaffold under umask 0" scaffold_umask0
+assert_no_shared_write "$TMP/umask-parent" "umask0 parent"
+assert_no_shared_write "$TMP/umask-parent/sub" "umask0 sub-parent"
+assert_no_shared_write "$TMP/umask-parent/sub/umask-app" "umask0 app dir"
+assert_no_shared_write "$TMP/umask-parent/sub/umask-app/public" "umask0 public dir"
+executed=$((executed+1))
+[ "$(stat -c %a "$TMP/umask-parent/sub/umask-app/.env")" = "600" ] \
+  || { echo "SMOKE FAIL: umask0 .env mode is not 600"; fails=$((fails+1)); }
+
+# A pre-existing empty target keeps its stricter mode through
+# the staging rename; a looser one is capped, never widened.
+mkdir -p "$TMP/pre700/private-app" "$TMP/pre777/loose-app"
+chmod 700 "$TMP/pre700/private-app"
+chmod 777 "$TMP/pre777/loose-app"
+expect_rc 0 "scaffold into pre-existing 0700 target" \
+  "$BIN" private-app --template full --dir "$TMP/pre700"
+executed=$((executed+1))
+[ "$(stat -c %a "$TMP/pre700/private-app")" = "700" ] \
+  || { echo "SMOKE FAIL: pre-existing 0700 target widened to $(stat -c %a "$TMP/pre700/private-app")"; fails=$((fails+1)); }
+expect_rc 0 "scaffold into pre-existing 0777 target" \
+  "$BIN" loose-app --dir "$TMP/pre777"
+assert_no_shared_write "$TMP/pre777/loose-app" "pre-existing 0777 target capped"
+
+# A world-writable ancestor without the sticky bit is refused
+# (anyone could swap staging/target entries in it), in a dry
+# run too; a sticky world-writable ancestor stays usable. The
+# implicit working directory is checked the same way.
+mkdir -p "$TMP/ww-parent" "$TMP/sticky-parent"
+chmod 777 "$TMP/ww-parent"
+chmod 1777 "$TMP/sticky-parent"
+expect_rc 1 "world-writable parent refused" \
+  "$BIN" ww-app --template full --dir "$TMP/ww-parent"
+expect_rc 1 "world-writable parent dry-run refused" \
+  "$BIN" ww-app --dir "$TMP/ww-parent" --dry-run
+executed=$((executed+1))
+[ -z "$(ls -A "$TMP/ww-parent")" ] \
+  || { echo "SMOKE FAIL: scaffold wrote into world-writable parent"; ls -la "$TMP/ww-parent"; fails=$((fails+1)); }
+expect_rc 0 "sticky world-writable parent accepted" \
+  "$BIN" sticky-app --template full --dir "$TMP/sticky-parent"
+scaffold_ww_cwd() { (cd "$TMP/ww-parent" && "$BIN" cwd-app --dir .); }
+expect_rc 1 "world-writable cwd refused" scaffold_ww_cwd
+scaffold_sticky_cwd() { (cd "$TMP/sticky-parent" && "$BIN" cwd-app --dir .); }
+expect_rc 0 "sticky cwd accepted" scaffold_sticky_cwd
+
+# The root guard is physical: a relative parent landing on the
+# filesystem root through the cwd is refused like a spelling.
+dry_root_cwd() { (cd / && "$BIN" r6-root-app --dir . --dry-run); }
+expect_rc 1 "root via cwd dry-run refused" dry_root_cwd
+dry_root_parent() { (cd /tmp && "$BIN" r6-root-app --dir .. --dry-run); }
+expect_rc 1 "root via dotdot dry-run refused" dry_root_parent
+dry_tmp_control() { (cd /tmp && "$BIN" r6-root-control-app --dir ../tmp --dry-run); }
+expect_rc 0 "dotdot back into tmp dry-run accepted" dry_tmp_control
+
+# Dry-run divergence guards: a missing component plus ".."
+# landing on a symlink is refused in preview exactly like the
+# real run, every staging candidate taken fails the preview,
+# and a bidi formatting control in --dir is refused.
+mkdir -p "$TMP/r7-real"
+ln -s "$TMP/r7-real" "$TMP/r7-link"
+expect_rc 1 "dry-run missing dotdot symlink refused" \
+  "$BIN" r7-app --dir "$TMP/r7-missing/../r7-link" --dry-run
+executed=$((executed+1))
+[ ! -e "$TMP/r7-missing" ] \
+  || { echo "SMOKE FAIL: dry run created the missing component"; fails=$((fails+1)); }
+mkdir -p "$TMP/r7-parent"
+for i in $(seq 0 99); do
+  if [ "$i" -eq 0 ]; then
+    mkdir "$TMP/r7-parent/.r7-app.create-bloodstack-staging"
+  else
+    mkdir "$TMP/r7-parent/.r7-app.create-bloodstack-staging-$i"
+  fi
+done
+expect_rc 1 "dry-run staging exhausted refused" \
+  "$BIN" r7-app --dir "$TMP/r7-parent" --dry-run
+expect_rc 1 "bidi control in dir refused" \
+  "$BIN" r7-app --dir "$(printf '%s/p\342\200\256gnp' "$TMP")" --dry-run
+
+# Round 8: the target and staging candidates fold through a
+# missing component plus ".." in a dry run too (an occupied
+# landing spot and exhausted staging refuse the preview), an
+# overlong component hidden behind a missing prefix and an
+# invisible format control in --dir are refused.
+mkdir -p "$TMP/r8-cwd/r8-app"
+touch "$TMP/r8-cwd/r8-app/keep.txt"
+dry_r8_occupied() { (cd "$TMP/r8-cwd" && "$BIN" r8-app --dir "missing/.." --dry-run); }
+expect_rc 1 "dry-run missing dotdot occupied target refused" dry_r8_occupied
+mkdir -p "$TMP/r8-staging"
+for i in $(seq 0 99); do
+  if [ "$i" -eq 0 ]; then
+    mkdir "$TMP/r8-staging/.r8-app.create-bloodstack-staging"
+  else
+    mkdir "$TMP/r8-staging/.r8-app.create-bloodstack-staging-$i"
+  fi
+done
+dry_r8_staging() { (cd "$TMP/r8-staging" && "$BIN" r8-app --dir "missing/.." --dry-run); }
+expect_rc 1 "dry-run missing dotdot staging exhausted refused" dry_r8_staging
+executed=$((executed+1))
+[ ! -e "$TMP/r8-cwd/missing" ] && [ ! -e "$TMP/r8-staging/missing" ] \
+  || { echo "SMOKE FAIL: dry run created the missing component"; fails=$((fails+1)); }
+LONG_SEGMENT="$(printf 'b%.0s' $(seq 1 300))"
+expect_rc 1 "overlong dir segment behind missing refused" \
+  "$BIN" r8-app --dir "missing/$LONG_SEGMENT" --dry-run
+expect_rc 1 "invisible format control in dir refused" \
+  "$BIN" r8-app --dir "$(printf '%s/p\342\200\213x' "$TMP")" --dry-run
+expect_rc 1 "line separator in dir refused" \
+  "$BIN" r8-app --dir "$(printf '%s/p\342\200\250x' "$TMP")" --dry-run
+
+# Round 9: a creation parent with no write bit for anyone
+# (0555, like /proc and /sys) refuses the dry-run preview
+# exactly like the real run, instead of previewing a scaffold
+# that cannot be created there; nothing is written either way.
+mkdir -p "$TMP/r9-ro"
+chmod 555 "$TMP/r9-ro"
+expect_rc 1 "dry-run read-only parent refused" \
+  "$BIN" r9-app --dir "$TMP/r9-ro" --dry-run
+expect_rc 1 "real read-only parent refused" \
+  "$BIN" r9-app --dir "$TMP/r9-ro"
+expect_rc 1 "dry-run missing chain under read-only parent refused" \
+  "$BIN" r9-app --dir "$TMP/r9-ro/sub" --dry-run
+executed=$((executed+1))
+[ -z "$(ls -A "$TMP/r9-ro")" ] \
+  || { echo "SMOKE FAIL: read-only parent was written into"; ls -la "$TMP/r9-ro"; fails=$((fails+1)); }
+chmod 755 "$TMP/r9-ro"
+
+# Round 10: a creation parent where write and execute never
+# share a permission class (0120: owner execute, group write)
+# cannot hold the staging sibling for anyone, yet inspection
+# through the owner's execute bit let a dry run preview
+# success the real run could not deliver. Both refuse now,
+# including a missing chain under it; nothing is written.
+mkdir -p "$TMP/r10-disjoint"
+chmod 120 "$TMP/r10-disjoint"
+expect_rc 1 "dry-run disjoint write/execute parent refused" \
+  "$BIN" r10-app --dir "$TMP/r10-disjoint" --dry-run
+expect_rc 1 "real disjoint write/execute parent refused" \
+  "$BIN" r10-app --dir "$TMP/r10-disjoint"
+expect_rc 1 "dry-run missing chain under disjoint parent refused" \
+  "$BIN" r10-app --dir "$TMP/r10-disjoint/sub" --dry-run
+chmod 755 "$TMP/r10-disjoint"
+executed=$((executed+1))
+[ -z "$(ls -A "$TMP/r10-disjoint")" ] \
+  || { echo "SMOKE FAIL: disjoint parent was written into"; ls -la "$TMP/r10-disjoint"; fails=$((fails+1)); }
 
 echo "create-bloodstack smoke: executed=$executed failure(s)=$fails"
 [ "$executed" -ge 1 ] && [ "$fails" -eq 0 ]

@@ -5,48 +5,161 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Added
 
-- Rumi Batch4 CREATE01: the `full` template is now a running
-  server, not pure handlers with empty deps and no HTTP layer.
-  Generated `server.blood` serves HTTP/1.1 over `std.sys.Net`
-  (hence `deps: []` stays honest — no download needed — while
-  caps gain `.Net`): `blood run` binds 127.0.0.1 at the
-  configured `PORT` and answers `/`, `/about`, `/health`,
-  `/api/items`, and the static assets through `dispatch()`, so
-  the security headers are actually sent. Request parsing is
-  fail-closed (exact request line, percent-decoding rejects bad
-  escapes, decoded controls, and invalid UTF-8 with 400; other
-  methods get 405; static files are an exact allowlist, so no
-  user-controlled path reaches the filesystem). Honest limits
-  are documented in the README and generated app: localhost
-  only, sequential, `Connection: close`, 16 KiB request-head
-  cap, GET/HEAD only, no TLS. `ci-smoke.sh` now starts the
-  generated full app and curls it instead of expecting it to
-  exit.
+- Real distribution shape, eliminating the "program, not a
+  library; no published form" limit: `scripts/package-release.sh`
+  builds a deterministic, checksum-pinned release tarball
+  (tracked files only, dirty-tree and stale-`SHA256SUMS` refusal,
+  standalone binary by default, `--source-only` opt-out),
+  `install.sh` installs it fail-closed (pinned SHA-256 required,
+  traversal/absolute/link/device/setuid entries refused, complete
+  internal `SHA256SUMS` verification, version identity check,
+  atomic publish, no overwrite, symlinked prefix refused), and
+  `bin/create-bloodstack` is the installed launcher.
+  `dist/test_distribution.py` attacks the installer with crafted
+  tarballs and proves the installed launcher scaffolds into the
+  caller's directory, hostile `--dir` included.
+- The full template serves real HTTP via `std.sys.Net`
+  (`server.blood`, 127.0.0.1, no TLS, exact static allowlist),
+  applies its security headers to every response, sanitizes
+  request logging, and escapes DEL/U+2028/U+2029/`<>&` in JSON.
+- The suggested `cd` line is shell-quoted, so a hostile `--dir`
+  stays one literal argument when copy-pasted; `as`/`in`/`is`
+  join the reserved names fail-closed.
+
+### Changed
+
+- Integrated main v0.1.2 (Blood 0.0.29, shipped-gate scaffold
+  hardening, 62 tests) with the hardening branch instead of
+  letting the branch snapshot overwrite it (ERR-20270101-002);
+  CI pins checkout by SHA on ubuntu-24.04 with the checksum-
+  verified Blood 0.0.29 installer and runs check, test, smoke,
+  and the distribution tests.
+
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
+
+
+## [0.1.0] - 2026-12-31
 
 ### Fixed
 
-- Rumi Batch4 json_escape P2: generated `json_escape` now also
-  escapes DEL (`\u007f`) and the U+2028/U+2029 line/paragraph
-  separators (`\u2028`/`\u2029`), so its output is safe in
-  terminals, logs, and script-embedded JSON, on top of the
-  existing quote, backslash, `\n`/`\r`/`\t`, and `<0x20`
-  control escapes. (A lone surrogate cannot occur in a valid
-  UTF-8 `str`.) Generated api/full tests pin all of these.
+- Round 10 dry-run/disjoint-mode residual: a creation parent
+  in which no permission class carries both write and
+  execute (`0120` owner-execute/group-write, `0520`, sticky
+  `01102`, `0200`, `0210`) is refused in dry and real runs
+  alike, judged at the deepest existing component as spelled
+  and as folded through a missing component plus `..`.
+  Creating an entry needs write and execute in the caller's
+  own class, so such a parent cannot hold the staging
+  sibling or the next missing component for anyone; the
+  round 9 write-bit check let it through because a caller
+  whose class holds execute inspects the target fine, so the
+  preview promised a scaffold the real run then failed to
+  create. A parent some class can create in but the caller
+  cannot, a read-only mount still carrying write bits, and
+  an extreme umask remain a documented preview limit.
 
-- Audit 2026-12-31 follow-up (tickets CREATE-BLOODSTACK-01..06):
-  the suggested `cd` next-step line is now shell-quoted, so a
-  `--dir` containing spaces, `$()`, backticks, or quotes cannot
-  become shell syntax when copy-pasted; `as`/`in`/`is` join the
-  reserved app names; generated api/full responses carry the
-  default security headers in a new `Response.headers` field
-  (applied by the constructors and guaranteed by `dispatch()`,
-  not merely defined); generated request log lines and the
-  printed app name/env are sanitized against CRLF/ESC log and
-  terminal injection; generated tests pin the exact reflected
-  `<script>alert(1)</script>` 404 trigger and JSON control
-  escapes (`\u0008`, `\u000c`, `\u001f`).
+- Round 9 dry-run/read-only-parent residual: a creation
+  parent carrying no write bit for anyone (a mode-`0555` or
+  `0111` parent, `/proc`, `/sys`) is refused in dry and real
+  runs alike, judged at the deepest existing component of
+  the parent chain as spelled and as folded through a
+  missing component plus `..` (`missing/../ro`,
+  `ro/sub/deep`), before anything is created. The preview
+  previously promised a scaffold there and the real run
+  failed partway; the refusal is by policy, so it also
+  applies to a caller the kernel would have let write into
+  a merely mode-read-only directory. A read-only ancestor
+  above a writable deepest component stays allowed. A
+  parent writable by someone else but not the caller, a
+  read-only mount still carrying write bits, and an extreme
+  umask cannot be told from mode bits alone and remain a
+  documented preview limit.
+
+- Round 8 dry-run/path residuals: a dry run now folds the
+  target and every staging candidate through a missing
+  component plus `..` (`--dir missing/..`), so an occupied or
+  symlinked landing spot and exhausted staging refuse the
+  preview exactly as a real run refuses them, instead of
+  reading absent through the missing component. A `--dir`
+  component longer than 255 characters is refused in both
+  modes (hidden behind a missing prefix it previewed success
+  and failed the real run), and a parent so deep that the
+  staging sibling plus the longest planned file would exceed
+  4095 characters is refused up front in both modes and in
+  the writer. Invisible Unicode format controls beyond the
+  round 7 bidi/C1 list are refused in `--dir` (zero-width
+  space, word joiner, soft hyphen, line/paragraph separators,
+  deprecated format controls, interlinear annotation, tag
+  characters, and the remaining format marks), since the path
+  is echoed raw; joiners and variation selectors stay allowed.
+
+- Round 7 dry-run residuals: a dry run refuses a symlinked or
+  non-directory parent landed on through a missing component
+  plus `..`, refuses when every staging candidate is taken,
+  and refuses bidi/C1 formatting controls in `--dir`.
+
+- Round 6 staging/ancestor/mode residuals: created parent
+  components, staging, and planned subdirectories are capped
+  at mode `0755`, so a umask of 0 no longer leaves a
+  world-writable app directory around the mode-`0600` `.env`
+  (anyone could have replaced it). Staging now inherits a
+  pre-existing empty target's mode with group/other write and
+  special bits stripped and owner `rwx` guaranteed — a private
+  `0700` target stays `0700` instead of widening to the umask
+  default, and a `0777` target is capped to `0755` — closing
+  the round 5 known residual. A world-writable ancestor
+  without the sticky bit (the working directory and the root
+  included) is refused in real and dry runs, since anyone
+  could swap staging/target entries inside it; sticky
+  world-writable ancestors such as `/tmp` stay usable. The
+  root guard is now physical: a relative parent landing on
+  the filesystem root through the working directory (`--dir .`
+  in `/`, `--dir ..` in `/tmp`) and a writer target reached
+  the same way are refused like root spellings. Recorded
+  identity includes mode (a chmodded staging, ancestor, or
+  pre-existing target refuses) and file status-change time (a
+  rollback candidate edited at the same length with its mtime
+  restored is kept). The `.env` mode is verified after writing
+  — no group/other bits — so a filesystem that ignores the
+  creation mode fails closed instead of stranding a readable
+  secret.
+
+- Round 5 staging/ancestor residuals: the writer now refuses an
+  absolute target sitting directly in the filesystem root in
+  every spelling (`/app`, `//app`, `/./app`, `/tmp/../app`) —
+  `parent_of("/app")` previously returned the working directory,
+  so the staging directory was claimed in the cwd and renamed
+  onto a root-level target. `--dry-run` now refuses a symlinked,
+  occupied, or non-directory target exactly as a real run does
+  (it previously previewed all three as would-create). `--dir`,
+  the writer target, and planned paths are capped at 4096
+  characters (planned segments at 255), so an overlong parent
+  cannot flood the terminal through the plan or an error.
+  Rollback/verify file identity now includes modification time:
+  a file edited after creation at the same length is left in
+  place instead of removed. The staging directory, created
+  subdirectories, parent-chain ancestors, and a pre-existing
+  empty target are rechecked by identity (not just kind) before
+  every write and before the rename, a target that appears
+  during the write refuses the rename, and staging directory
+  entries are synced before the rename. (The rename then did
+  not preserve a pre-existing empty target's mode; round 6
+  above closes that residual.)
 
 - Audit 2026-12-31: generated pages escape the reflected 404 path
   and the full template's layout `<title>` (`html_escape`), closing
@@ -153,8 +266,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   Refusing the sqlite default in production would be a behavior
   change for the owner to decide, not a silent fix.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - CLI scaffolding that generates a new application skeleton in pure
@@ -168,5 +279,15 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - `--dry-run` planning that prints the full file list and writes
   nothing, plus `--dir`, `--list-templates`, `--help`, and
   `--version`.
+
+### Known limitations
+
+- A program, not a library dependency, and no distribution shape
+  (binary release vs `blood pkg`) exists yet: run it from a local
+  checkout with a Blood toolchain.
+- Dry-run preview cannot tell from mode bits alone whether a parent
+  writable by someone else is writable by the caller, whether a
+  read-only mount still carries write bits, or whether an extreme
+  umask will block creation; those remain documented preview limits.
 
 Tested with Blood toolchain 0.0.28.

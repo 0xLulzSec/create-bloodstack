@@ -1,0 +1,129 @@
+#!/bin/sh
+# create-bloodstack launcher.  Resolves its own location through
+# the install symlink (bounded, loop-refusing), then execs the
+# standalone binary shipped in the release tarball.  A source-only
+# tarball has no binary: the launcher then runs the installed
+# package through the caller's Blood toolchain from the package
+# directory (Blood resolves packages from the working directory),
+# rewriting a relative --dir (or the implicit current directory)
+# to an absolute path first so scaffolding still lands relative to
+# the caller's directory, never inside the install tree.
+set -eu
+
+self="$0"
+hops=0
+while [ -L "$self" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || { echo "create-bloodstack: symlink loop resolving launcher" >&2; exit 1; }
+    target="$(readlink "$self")"
+    case "$target" in
+        /*) self="$target" ;;
+        *) self="$(dirname "$self")/$target" ;;
+    esac
+done
+bindir="$(cd "$(dirname "$self")" && pwd -P)"
+root="$(dirname "$bindir")"
+
+[ -f "$root/package.blood" ] && [ -f "$root/scaffold.blood" ] || {
+    echo "create-bloodstack: installed package not found under $root" >&2
+    exit 1
+}
+
+if [ -f "$bindir/create-bloodstack-bin" ] && [ ! -L "$bindir/create-bloodstack-bin" ]; then
+    exec "$bindir/create-bloodstack-bin" "$@"
+fi
+
+blood_bin="${BLOOD_BIN:-blood}"
+command -v "$blood_bin" >/dev/null 2>&1 || {
+    echo "create-bloodstack: no standalone binary in this install and no Blood toolchain on PATH (set BLOOD_BIN)" >&2
+    exit 1
+}
+
+# Source-only fallback: absolutize --dir against the caller's cwd.
+# Arguments are rebuilt positionally; nothing is ever eval'd, so
+# spaces, quotes, and $() in values stay literal.
+caller="$PWD"
+seen_dir=0
+seen_name=0
+seen_action=0
+end_opts=0
+after_dashdash=0
+dashdash_name=""
+count=$#
+i=0
+while [ "$i" -lt "$count" ]; do
+    arg="$1"; shift; i=$((i + 1))
+    if [ "$end_opts" -eq 1 ]; then
+        seen_name=1
+        after_dashdash=$((after_dashdash + 1))
+        [ "$after_dashdash" -eq 1 ] && dashdash_name="$arg"
+        set -- "$@" "$arg"
+        continue
+    fi
+    case "$arg" in
+        --) end_opts=1; set -- "$@" "$arg" ;;
+        --dir)
+            seen_dir=1
+            set -- "$@" "$arg"
+            if [ "$i" -lt "$count" ]; then
+                value="$1"; shift; i=$((i + 1))
+                case "$value" in
+                    /*) set -- "$@" "$value" ;;
+                    *) set -- "$@" "$caller/$value" ;;
+                esac
+            fi
+            ;;
+        --dir=*)
+            seen_dir=1
+            value="${arg#--dir=}"
+            case "$value" in
+                /*) set -- "$@" "$arg" ;;
+                *) set -- "$@" "--dir=$caller/$value" ;;
+            esac
+            ;;
+        --help|--version|--list-templates)
+            seen_action=1; set -- "$@" "$arg" ;;
+        --template|-t)
+            set -- "$@" "$arg"
+            if [ "$i" -lt "$count" ]; then
+                set -- "$@" "$1"; shift; i=$((i + 1))
+            fi
+            ;;
+        -*)
+            set -- "$@" "$arg" ;;
+        *)
+            # "new" is the optional subcommand word, not the name.
+            if [ "$arg" != "new" ] || [ "$seen_name" -eq 1 ]; then
+                seen_name=1
+            fi
+            set -- "$@" "$arg" ;;
+    esac
+done
+if [ "$seen_name" -eq 1 ] && [ "$seen_dir" -eq 0 ] && [ "$seen_action" -eq 0 ]; then
+    # Insert --dir <caller> before a trailing "--" would change its
+    # meaning, so append it only when no "--" was given; with "--"
+    # the name is already positional and --dir must precede it, so
+    # rebuild without the marker in that case.
+    if [ "$end_opts" -eq 0 ]; then
+        set -- "$@" --dir "$caller"
+    elif [ "$after_dashdash" -eq 1 ]; then
+        case "$dashdash_name" in
+            -*) ;; # a rejected name must stay rejected, not become a flag
+            *)
+        count=$#
+        i=0
+        while [ "$i" -lt "$count" ]; do
+            arg="$1"; shift; i=$((i + 1))
+            [ "$arg" = "--" ] || set -- "$@" "$arg"
+        done
+        set -- "$@" --dir "$caller" --
+        # The name was the last positional; it now sits before
+        # --dir, which the CLI accepts (options may follow the
+        # name), and "--" with nothing after it is end-of-options.
+            ;;
+        esac
+    fi
+fi
+
+cd "$root"
+exec "$blood_bin" run -- "$@"
