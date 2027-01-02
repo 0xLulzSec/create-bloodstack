@@ -24,6 +24,7 @@ security audit of your own code.
 Report it privately through GitHub private vulnerability reporting
 for this repository:
 <https://github.com/0xLulzSec/create-bloodstack/security/advisories/new>
+or by email to <anonymous@rebirth666.com>.
 
 A useful report includes:
 
