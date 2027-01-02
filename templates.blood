@@ -17,7 +17,7 @@ fn file(path: str, contents: str) -> PlannedFile {
 }
 
 fn package_file(caps: str) -> PlannedFile {
-    file("package.blood", "/// __NAME__ application package.\nPackage {\n    name: \"__PKG__\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.29\"\n    entry: \"__PKG__.main\"\n    caps: [${caps}]\n    deps: []\n}\n")
+    file("package.blood", "/// __NAME__ application package.\nPackage {\n    name: \"__PKG__\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.30\"\n    entry: \"__PKG__.main\"\n    caps: [${caps}]\n    deps: []\n}\n")
 }
 
 fn gitignore_file() -> PlannedFile {

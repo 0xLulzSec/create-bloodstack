@@ -260,7 +260,7 @@ test "generate into a temp directory verifies every template" {
                 assert !contents.contains("__PKG__")
             }
             let pkg = std.sys.Fs.read_text("${report.target}/package.blood")?
-            assert pkg.contains("toolchain: \"0.0.29\"")
+            assert pkg.contains("toolchain: \"0.0.30\"")
             let routes = std.sys.Fs.read_text("${report.target}/routes.blood")?
             assert routes.contains("/health")
             let env = std.sys.Fs.read_text("${report.target}/.env.example")?
